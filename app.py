@@ -22,11 +22,11 @@ from pypdf import PdfReader, PdfWriter
 
 from PySide6.QtCore import (
     Qt, QSize, QPoint, QPointF, QRectF, QObject, QRunnable, QThreadPool,
-    Signal, Slot, QPropertyAnimation, QEasingCurve,
+    Signal, Slot, QPropertyAnimation, QEasingCurve, QUrl,
 )
 from PySide6.QtGui import (
     QImage, QPixmap, QIcon, QColor, QPainter, QFont, QTransform, QFontMetrics,
-    QPen, QPainterPath,
+    QPen, QPainterPath, QDesktopServices,
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
@@ -34,11 +34,50 @@ from PySide6.QtWidgets import (
     QStackedWidget, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
 )
 
+def resource_path(name: str) -> str:
+    """Ruta a un recurso, valida en desarrollo y dentro del .exe (PyInstaller)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
 # ----------------------------------------------------------------------------
-# Configuracion visual
+# Tema visual: si existe theme.json (empaquetado junto a la app) se usa para
+# personalizar colores y marca (ediciones corporativas). Sin el, tema verde.
 # ----------------------------------------------------------------------------
-ACCENT = "#0f5f43"        # verde navy
-ACCENT_DARK = "#0a4732"   # verde navy oscuro (hover)
+def _load_theme() -> dict:
+    path = resource_path("theme.json")
+    if os.path.exists(path):
+        try:
+            import json
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            pass
+    return {}
+
+
+_T = _load_theme()
+
+ACCENT = _T.get("accent", "#0f5f43")            # color principal
+ACCENT_DARK = _T.get("accent_dark", "#0a4732")  # hover
+ACCENT_PRESSED = _T.get("accent_pressed", "#083a29")
+TITLE_COLOR = _T.get("title_color", "#23282e")  # color del titulo de la app
+SELECTED_BG = _T.get("selected_bg", "#f4faf7")  # fondo de tarjeta seleccionada
+PILL_BG = _T.get("pill_bg", "#f2f8f5")          # pastilla de credito
+PILL_BORDER = _T.get("pill_border", "#dce9e2")
+RANGE_BG = _T.get("range_bg", "#f1ecfa")        # boton rango de paginas
+RANGE_FG = _T.get("range_fg", "#6d4fa1")
+RANGE_BORDER = _T.get("range_border", "#ddd1f0")
+RANGE_HOVER = _T.get("range_hover", "#e6ddf5")
+WINDOW_TITLE = _T.get("window_title", "Unir PDF")
+APP_ICON = _T.get("icon", "icon.ico")           # icono de ventana/barra de tareas
+CREDIT_TEXT = _T.get("credit_text", "LUCAS CORBO")
+CREDIT_SMALL = bool(_T.get("credit_small", False))
+CREDIT_URL = _T.get("credit_url", "https://www.linkedin.com/in/lcorbo-garateguy/")
+HEADER_LOGO = _T.get("header_logo")             # imagen de marca en el header
+WATERMARK = _T.get("watermark")                 # logo de fondo en el tablero
+WATERMARK_OPACITY = float(_T.get("watermark_opacity", 0.07))
+
 THUMB_W = 150             # ancho de la miniatura en px
 THUMB_H = 186             # alto de la miniatura en px
 CARD_W = 188              # ancho de la tarjeta
@@ -49,11 +88,37 @@ ANIM_MS = 220             # duracion de las animaciones de reordenamiento
 # contador global para asignar un id estable a cada tarjeta
 _id_counter = itertools.count(1)
 
+_WM_CACHE = "?"           # cache perezosa del pixmap de marca de agua
 
-def resource_path(name: str) -> str:
-    """Ruta a un recurso, valida en desarrollo y dentro del .exe (PyInstaller)."""
-    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, name)
+
+def _watermark_pixmap():
+    """Logo de marca de agua (cacheado), o None si el tema no define uno."""
+    global _WM_CACHE
+    if _WM_CACHE == "?":
+        if WATERMARK:
+            path = resource_path(WATERMARK)
+            _WM_CACHE = QPixmap(path) if os.path.exists(path) else None
+        else:
+            _WM_CACHE = None
+    return _WM_CACHE
+
+
+def paint_watermark(widget):
+    """Dibuja el logo del tema centrado y translucido sobre el widget."""
+    pm = _watermark_pixmap()
+    if pm is None or pm.isNull():
+        return
+    p = QPainter(widget)
+    p.setOpacity(WATERMARK_OPACITY)
+    w = min(int(widget.width() * 0.5), 460)
+    if w < 40:
+        p.end()
+        return
+    scaled = pm.scaledToWidth(w, Qt.SmoothTransformation)
+    x = (widget.width() - scaled.width()) // 2
+    y = (widget.height() - scaled.height()) // 2
+    p.drawPixmap(x, y, scaled)
+    p.end()
 
 
 # ----------------------------------------------------------------------------
@@ -535,6 +600,10 @@ class CardBoard(QWidget):
         super().showEvent(event)
         self.relayout(animate=False)
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        paint_watermark(self)   # logo corporativo de fondo (si el tema lo define)
+
     # ---- gestion de tarjetas -------------------------------------------
     def add_card(self, path):
         card = PdfCard(self, path, next(_id_counter))
@@ -735,7 +804,7 @@ class PreviewDialog(QDialog):
     def __init__(self, path: str, rotation: int = 0, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Vista previa  -  " + os.path.basename(path))
-        icon_file = resource_path("icon.ico")
+        icon_file = resource_path(APP_ICON)
         if os.path.exists(icon_file):
             self.setWindowIcon(QIcon(icon_file))
         self.resize(760, 820)
@@ -842,6 +911,25 @@ class DropZone(QFrame):
             self.filesDropped.emit(pdfs)
         event.acceptProposedAction()
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        paint_watermark(self)
+
+
+# ----------------------------------------------------------------------------
+# Pastilla de credito clicable (abre el perfil del autor)
+# ----------------------------------------------------------------------------
+class BrandPill(QFrame):
+    def __init__(self):
+        super().__init__()
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("LinkedIn — Lucas Corbo")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and CREDIT_URL:
+            QDesktopServices.openUrl(QUrl(CREDIT_URL))
+        super().mousePressEvent(event)
+
 
 # ----------------------------------------------------------------------------
 # Ventana principal
@@ -849,8 +937,8 @@ class DropZone(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Unir PDF")
-        icon_file = resource_path("icon.ico")
+        self.setWindowTitle(WINDOW_TITLE)
+        icon_file = resource_path(APP_ICON)
         if os.path.exists(icon_file):
             self.setWindowIcon(QIcon(icon_file))
         self.resize(980, 720)
@@ -865,23 +953,32 @@ class MainWindow(QMainWindow):
         hl.setSpacing(10)
 
         logo = QLabel()
-        icon_png = resource_path("icon.ico")
-        if os.path.exists(icon_png):
-            logo.setPixmap(QIcon(icon_png).pixmap(28, 28))
+        header_logo = resource_path(HEADER_LOGO) if HEADER_LOGO else None
+        if header_logo and os.path.exists(header_logo):
+            # logo corporativo del tema
+            logo.setPixmap(QPixmap(header_logo).scaledToHeight(
+                40, Qt.SmoothTransformation))
+        else:
+            icon_png = resource_path(APP_ICON)
+            if os.path.exists(icon_png):
+                logo.setPixmap(QIcon(icon_png).pixmap(28, 28))
         title = QLabel("Unir PDF")
         title.setObjectName("appTitle")
 
-        # marca profesional: "by · LUCAS CORBO" en una pastilla sutil
-        brand = QFrame()
+        # credito: "by · <autor>" — pastilla fina y clicable (abre LinkedIn)
+        brand = BrandPill()
         brand.setObjectName("brand")
         bl = QHBoxLayout(brand)
-        bl.setContentsMargins(14, 5, 14, 5)
-        bl.setSpacing(7)
+        if CREDIT_SMALL:
+            bl.setContentsMargins(9, 1, 9, 1)
+        else:
+            bl.setContentsMargins(12, 2, 12, 2)
+        bl.setSpacing(6)
         brand_by = QLabel("by")
         brand_by.setObjectName("brandBy")
         brand_dot = QLabel("·")
         brand_dot.setObjectName("brandDot")
-        brand_name = QLabel("LUCAS CORBO")
+        brand_name = QLabel(CREDIT_TEXT)
         brand_name.setObjectName("brandName")
         bl.addWidget(brand_by)
         bl.addWidget(brand_dot)
@@ -1183,17 +1280,18 @@ QMainWindow, QWidget {{
 }}
 QLabel {{ background: transparent; }}
 #header {{ background: #ffffff; border-bottom: 1px solid #e8ebee; }}
-#appTitle {{ font-size: 20px; font-weight: 700; color: #23282e; letter-spacing: -0.3px; }}
+#appTitle {{ font-size: 20px; font-weight: 700; color: {TITLE_COLOR}; letter-spacing: -0.3px; }}
 #brand {{
-    background: #f2f8f5;
-    border: 1px solid #dce9e2;
-    border-radius: 15px;
+    background: {PILL_BG};
+    border: 1px solid {PILL_BORDER};
+    border-radius: {'9px' if CREDIT_SMALL else '11px'};
 }}
-#brandBy {{ font-size: 11px; font-style: italic; color: #93a09a; background: transparent; }}
-#brandDot {{ font-size: 11px; color: #b9c8c1; background: transparent; }}
+#brand:hover {{ border-color: {ACCENT}; }}
+#brandBy {{ font-size: {'9px' if CREDIT_SMALL else '10px'}; font-style: italic; color: #93a09a; background: transparent; }}
+#brandDot {{ font-size: {'9px' if CREDIT_SMALL else '10px'}; color: #b9c8c1; background: transparent; }}
 #brandName {{
-    font-size: 12px; font-weight: 700; color: {ACCENT};
-    letter-spacing: 2px; background: transparent;
+    font-size: {'10px' if CREDIT_SMALL else '11px'}; font-weight: 600; color: {ACCENT};
+    letter-spacing: {'1px' if CREDIT_SMALL else '1.5px'}; background: transparent;
 }}
 #toolbar {{ background: #ffffff; border-bottom: 1px solid #e8ebee; }}
 #sep {{ color: #e0e3e7; margin: 2px 4px; }}
@@ -1205,7 +1303,7 @@ QPushButton#primary {{
     padding: 10px 24px; font-size: 14px; font-weight: 600;
 }}
 QPushButton#primary:hover {{ background: {ACCENT_DARK}; }}
-QPushButton#primary:pressed {{ background: #083a29; }}
+QPushButton#primary:pressed {{ background: {ACCENT_PRESSED}; }}
 QPushButton#primary:disabled {{ background: #b9d2c7; }}
 QPushButton#secondary {{
     background: #ffffff; color: #4a5058; border: 1px solid #d8dde2;
@@ -1221,7 +1319,7 @@ QPushButton#toolAdd {{
     border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 600;
 }}
 QPushButton#toolAdd:hover {{ background: {ACCENT_DARK}; }}
-QPushButton#toolAdd:pressed {{ background: #083a29; }}
+QPushButton#toolAdd:pressed {{ background: {ACCENT_PRESSED}; }}
 
 QPushButton#toolDanger {{
     background: #fdeeee; color: #b8352f; border: 1px solid #f2cfcd;
@@ -1244,11 +1342,11 @@ QPushButton#toolRotate:disabled {{
 }}
 
 QPushButton#toolRange {{
-    background: #f1ecfa; color: #6d4fa1; border: 1px solid #ddd1f0;
+    background: {RANGE_BG}; color: {RANGE_FG}; border: 1px solid {RANGE_BORDER};
     border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
 }}
-QPushButton#toolRange:hover {{ background: #e6ddf5; border-color: #c9b8e6; }}
-QPushButton#toolRange:pressed {{ background: #d9ccf0; }}
+QPushButton#toolRange:hover {{ background: {RANGE_HOVER}; }}
+QPushButton#toolRange:pressed {{ background: {RANGE_BORDER}; }}
 QPushButton#toolRange:disabled {{
     background: #f7f8f9; color: #c3c9cf; border-color: #edeff2;
 }}
@@ -1269,7 +1367,7 @@ QPushButton#toolRange:disabled {{
 }}
 #card[selected="true"] {{
     border: 2px solid {ACCENT};
-    background: #f4faf7;
+    background: {SELECTED_BG};
 }}
 #thumb {{ background: transparent; }}
 #cardName {{ font-size: 12px; font-weight: 600; color: #3b414a; }}
@@ -1312,7 +1410,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Unir PDF")
     app.setFont(QFont("Segoe UI", 10))
-    icon_file = resource_path("icon.ico")
+    icon_file = resource_path(APP_ICON)
     if os.path.exists(icon_file):
         app.setWindowIcon(QIcon(icon_file))
     win = MainWindow()

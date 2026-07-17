@@ -2,6 +2,7 @@
 build/
 dist/
 Instalador_UnirPDF/
+Instalador_Gouvia/
 __pycache__/
 *.pyc
 

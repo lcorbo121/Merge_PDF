@@ -1,0 +1,20 @@
+{
+  "window_title": "Unir PDF — Gouvia SA",
+  "icon": "icon_gouvia.ico",
+  "accent": "#1ba394",
+  "accent_dark": "#148578",
+  "accent_pressed": "#0f6e63",
+  "title_color": "#2080b0",
+  "selected_bg": "#eefaf8",
+  "pill_bg": "#f4f9fc",
+  "pill_border": "#d8e8f1",
+  "range_bg": "#fdf1e5",
+  "range_fg": "#c8731f",
+  "range_border": "#f5d8b8",
+  "range_hover": "#fae3cb",
+  "credit_text": "lcorbo",
+  "credit_small": true,
+  "header_logo": "gouvia_logo.png",
+  "watermark": "gouvia_logo.png",
+  "watermark_opacity": 0.07
+}

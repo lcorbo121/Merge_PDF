@@ -1,0 +1,29 @@
+========================================
+   UNIR PDF  -  Edicion GOUVIA S.A.
+              by lcorbo
+========================================
+
+COMO INSTALAR (Windows 10 / 11)
+-------------------------------------
+1. Copia esta carpeta completa al equipo (o dejala en el pendrive).
+2. Haz doble clic en:   Instalar.bat
+3. Listo. Se creara el acceso directo "Unir PDF - Gouvia SA"
+   en el Escritorio y en el Menu Inicio.
+
+   * No necesita permisos de administrador.
+   * No necesita tener Python instalado.
+
+COMO USAR
+-------------------------------------
+- Abre "Unir PDF - Gouvia SA" desde el Escritorio.
+- Arrastra tus archivos PDF a la ventana (o pulsa "Anadir archivos").
+- Ordenalos arrastrando las tarjetas.
+- Opcional: rotar paginas, elegir rango de paginas o previsualizar.
+- Pulsa "Unir PDF" y elige donde guardar el resultado.
+
+COMO DESINSTALAR
+-------------------------------------
+- Doble clic en Desinstalar.bat, o
+- "Agregar o quitar programas" > "Unir PDF - Gouvia SA" > Desinstalar.
+
+========================================
