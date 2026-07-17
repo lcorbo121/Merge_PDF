@@ -1,0 +1,28 @@
+========================================
+   UNIR PDF  -  by Lucas Corbo
+========================================
+
+COMO INSTALAR (Windows 10 / 11)
+-------------------------------------
+1. Copia esta carpeta completa al equipo (o dejala en el pendrive).
+2. Haz doble clic en:   Instalar.bat
+3. Listo. Se creara un acceso directo "Unir PDF" en el Escritorio
+   y en el Menu Inicio.
+
+   * No necesita permisos de administrador.
+   * No necesita tener Python instalado.
+
+COMO USAR
+-------------------------------------
+- Abre "Unir PDF" desde el Escritorio.
+- Arrastra tus archivos PDF a la ventana (o pulsa "Anadir archivos").
+- Ordenalos arrastrando las miniaturas.
+- Opcional: seleccionalos y usa "Rotar" o "Rango de paginas...".
+- Pulsa "Unir PDF" y elige donde guardar el resultado.
+
+COMO DESINSTALAR
+-------------------------------------
+- Doble clic en Desinstalar.bat, o
+- Ve a "Agregar o quitar programas" > "Unir PDF" > Desinstalar.
+
+========================================

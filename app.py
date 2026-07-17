@@ -1,0 +1,1324 @@
+"""
+Unir PDF  -  Aplicacion de escritorio para fusionar archivos PDF en uno solo.
+
+Replica la funcionalidad de https://www.ilovepdf.com/es/unir_pdf
+  - Anadir PDFs con un boton o arrastrando y soltando sobre la ventana
+  - Tablero de tarjetas animadas (una por PDF) con miniatura
+  - Reordenar arrastrando: las demas tarjetas se reacomodan con animaciones suaves
+  - Rotar paginas y elegir rango por archivo
+  - Previsualizar cualquier PDF
+  - Unir todo en un unico PDF respetando el orden
+
+Tecnologia: Python + PySide6 (Qt) + PyMuPDF (miniaturas) + pypdf (fusion).
+"""
+
+import sys
+import os
+import math
+import itertools
+
+import fitz  # PyMuPDF -> para renderizar miniaturas
+from pypdf import PdfReader, PdfWriter
+
+from PySide6.QtCore import (
+    Qt, QSize, QPoint, QPointF, QRectF, QObject, QRunnable, QThreadPool,
+    Signal, Slot, QPropertyAnimation, QEasingCurve,
+)
+from PySide6.QtGui import (
+    QImage, QPixmap, QIcon, QColor, QPainter, QFont, QTransform, QFontMetrics,
+    QPen, QPainterPath,
+)
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+    QLabel, QFileDialog, QMessageBox, QFrame, QInputDialog, QDialog, QScrollArea,
+    QStackedWidget, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
+)
+
+# ----------------------------------------------------------------------------
+# Configuracion visual
+# ----------------------------------------------------------------------------
+ACCENT = "#0f5f43"        # verde navy
+ACCENT_DARK = "#0a4732"   # verde navy oscuro (hover)
+THUMB_W = 150             # ancho de la miniatura en px
+THUMB_H = 186             # alto de la miniatura en px
+CARD_W = 188              # ancho de la tarjeta
+CARD_H = 258              # alto de la tarjeta
+GAP = 18                  # separacion entre tarjetas
+ANIM_MS = 220             # duracion de las animaciones de reordenamiento
+
+# contador global para asignar un id estable a cada tarjeta
+_id_counter = itertools.count(1)
+
+
+def resource_path(name: str) -> str:
+    """Ruta a un recurso, valida en desarrollo y dentro del .exe (PyInstaller)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+# ----------------------------------------------------------------------------
+# Workers: miniatura + conteo de paginas (en segundo plano)
+# ----------------------------------------------------------------------------
+class ThumbSignals(QObject):
+    done = Signal(int, QImage, int)     # item_id, imagen, num_paginas
+    failed = Signal(int, str)
+
+
+class ThumbWorker(QRunnable):
+    def __init__(self, item_id: int, path: str):
+        super().__init__()
+        self.item_id = item_id
+        self.path = path
+        self.signals = ThumbSignals()
+
+    @Slot()
+    def run(self):
+        try:
+            doc = fitz.open(self.path)
+            n_pages = doc.page_count
+            page = doc.load_page(0)
+            rect = page.rect
+            scale = min(THUMB_W / rect.width, THUMB_H / rect.height)
+            matrix = fitz.Matrix(scale, scale)
+            pix = page.get_pixmap(matrix=matrix, alpha=False)
+            img = QImage(
+                pix.samples, pix.width, pix.height, pix.stride,
+                QImage.Format_RGB888,
+            ).copy()
+            doc.close()
+            self.signals.done.emit(self.item_id, img, n_pages)
+        except Exception as exc:
+            self.signals.failed.emit(self.item_id, str(exc))
+
+
+# ----------------------------------------------------------------------------
+# Worker: fusiona los PDFs (aplica rotacion y rango por archivo)
+# ----------------------------------------------------------------------------
+class MergeSignals(QObject):
+    done = Signal(str)
+    failed = Signal(str)
+
+
+class MergeWorker(QRunnable):
+    def __init__(self, specs: list[dict], output: str):
+        super().__init__()
+        self.specs = specs
+        self.output = output
+        self.signals = MergeSignals()
+
+    @Slot()
+    def run(self):
+        writer = PdfWriter()
+        try:
+            for spec in self.specs:
+                reader = PdfReader(spec["path"])
+                if reader.is_encrypted:
+                    reader.decrypt("")
+                total = len(reader.pages)
+                indices = parse_ranges(spec.get("ranges"), total)
+                rotation = spec.get("rotation", 0) % 360
+                for idx in indices:
+                    page = reader.pages[idx]
+                    if rotation:
+                        page.rotate(rotation)
+                    writer.add_page(page)
+            with open(self.output, "wb") as fh:
+                writer.write(fh)
+            writer.close()
+            self.signals.done.emit(self.output)
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+
+
+def parse_ranges(spec, total: int) -> list[int]:
+    """Convierte "1-3,5,8-10" en indices 0-based validados. None/"" = todas."""
+    if not spec or not str(spec).strip():
+        return list(range(total))
+    indices = []
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            start, end = int(a), int(b)
+            if start > end:
+                start, end = end, start
+            for p in range(start, end + 1):
+                if 1 <= p <= total:
+                    indices.append(p - 1)
+        else:
+            p = int(part)
+            if 1 <= p <= total:
+                indices.append(p - 1)
+    seen, result = set(), []
+    for i in indices:
+        if i not in seen:
+            seen.add(i)
+            result.append(i)
+    return result or list(range(total))
+
+
+# ----------------------------------------------------------------------------
+# Imagenes de miniatura
+# ----------------------------------------------------------------------------
+def placeholder_pixmap() -> QPixmap:
+    pix = QPixmap(THUMB_W, THUMB_H)
+    pix.fill(QColor("#eef1f4"))
+    p = QPainter(pix)
+    p.setPen(QColor("#c4c9d0"))
+    p.drawRect(0, 0, THUMB_W - 1, THUMB_H - 1)
+    f = QFont()
+    f.setPointSize(11)
+    p.setFont(f)
+    p.drawText(pix.rect(), Qt.AlignCenter, "PDF")
+    p.end()
+    return pix
+
+
+def image_to_pixmap(img: QImage, rotation: int = 0) -> QPixmap:
+    if rotation:
+        img = img.transformed(QTransform().rotate(rotation))
+    canvas = QPixmap(THUMB_W, THUMB_H)
+    canvas.fill(Qt.white)
+    p = QPainter(canvas)
+    pm = QPixmap.fromImage(img).scaled(
+        THUMB_W, THUMB_H, Qt.KeepAspectRatio, Qt.SmoothTransformation
+    )
+    p.drawPixmap((THUMB_W - pm.width()) // 2, (THUMB_H - pm.height()) // 2, pm)
+    p.setPen(QColor("#dfe3e7"))
+    p.drawRect(0, 0, THUMB_W - 1, THUMB_H - 1)
+    p.end()
+    return canvas
+
+
+# ----------------------------------------------------------------------------
+# Iconos vectoriales minimalistas (dibujados, nitidos en HiDPI)
+# ----------------------------------------------------------------------------
+def _blank(size: int) -> QPixmap:
+    pm = QPixmap(size * 2, size * 2)
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.transparent)
+    return pm
+
+
+def eye_pixmap(color: str, size: int = 18) -> QPixmap:
+    """Ojo minimalista: contorno almendrado + pupila."""
+    pm = _blank(size)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.5)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    w = size
+    path = QPainterPath()
+    path.moveTo(2.2, w / 2)
+    path.quadTo(w / 2, w * 0.14, w - 2.2, w / 2)
+    path.quadTo(w / 2, w * 0.86, 2.2, w / 2)
+    p.drawPath(path)
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(QPointF(w / 2, w / 2), w * 0.14, w * 0.14)
+    p.end()
+    return pm
+
+
+def close_pixmap(color: str, size: int = 14) -> QPixmap:
+    """Aspa fina de cerrar."""
+    pm = _blank(size)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.6)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    m = 4.0
+    p.drawLine(QPointF(m, m), QPointF(size - m, size - m))
+    p.drawLine(QPointF(size - m, m), QPointF(m, size - m))
+    p.end()
+    return pm
+
+
+def rotate_pixmap(color: str, clockwise: bool = True, size: int = 16) -> QPixmap:
+    """Flecha circular de rotacion."""
+    pm = _blank(size)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.6)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    margin = 3.0
+    rect = QRectF(margin, margin, size - 2 * margin, size - 2 * margin)
+    p.drawArc(rect, 16 * 60, 16 * 300)   # arco con hueco arriba-derecha
+    # punta de flecha en el extremo del arco (60 grados), tangente horaria
+    cx = cy = size / 2
+    radius = (size - 2 * margin) / 2
+    theta = math.radians(60)
+    px = cx + radius * math.cos(theta)
+    py = cy - radius * math.sin(theta)
+    tx, ty = math.sin(theta), math.cos(theta)        # direccion horaria
+    nx, ny = math.cos(theta), -math.sin(theta)       # normal
+    tip = QPointF(px + tx * 4.2, py + ty * 4.2)
+    b1 = QPointF(px + nx * 2.6, py + ny * 2.6)
+    b2 = QPointF(px - nx * 2.6, py - ny * 2.6)
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawPolygon([tip, b1, b2])
+    p.end()
+    if not clockwise:
+        pm = pm.transformed(QTransform().scale(-1, 1))
+        pm.setDevicePixelRatio(2)
+    return pm
+
+
+class IconButton(QPushButton):
+    """Boton redondo con icono vectorial que cambia de color al hover."""
+
+    def __init__(self, normal_pm: QPixmap, hover_pm: QPixmap, parent=None):
+        super().__init__(parent)
+        self._normal = QIcon(normal_pm)
+        self._hover = QIcon(hover_pm)
+        self.setIcon(self._normal)
+        ratio = normal_pm.devicePixelRatio()
+        self.setIconSize(QSize(int(normal_pm.width() / ratio),
+                               int(normal_pm.height() / ratio)))
+
+    def enterEvent(self, event):
+        self.setIcon(self._hover)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.setIcon(self._normal)
+        super().leaveEvent(event)
+
+
+# ----------------------------------------------------------------------------
+# Tarjeta de un PDF
+# ----------------------------------------------------------------------------
+class PdfCard(QFrame):
+    def __init__(self, board, path, item_id):
+        super().__init__(board)
+        self.board = board
+        self.path = path
+        self.item_id = item_id
+        self.rotation = 0
+        self.ranges = None
+        self.pages = None
+        self.base_img = None
+        self._selected = False
+        self._dragging = False
+        self._new = True
+
+        self.setObjectName("card")
+        self.setFixedSize(CARD_W, CARD_H)
+
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(16)
+        shadow.setColor(QColor(0, 0, 0, 45))
+        shadow.setOffset(0, 3)
+        self.setGraphicsEffect(shadow)
+        self._shadow = shadow
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 12, 10, 10)
+        lay.setSpacing(6)
+
+        self.thumb = QLabel()
+        self.thumb.setObjectName("thumb")
+        self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setFixedHeight(THUMB_H)
+        self.thumb.setPixmap(placeholder_pixmap())
+
+        self.name = QLabel()
+        self.name.setObjectName("cardName")
+        self.name.setAlignment(Qt.AlignCenter)
+
+        self.info = QLabel("...")
+        self.info.setObjectName("cardInfo")
+        self.info.setAlignment(Qt.AlignCenter)
+
+        lay.addWidget(self.thumb)
+        lay.addWidget(self.name)
+        lay.addWidget(self.info)
+
+        # numero de orden (esquina superior izquierda)
+        self.badge = QLabel("1", self)
+        self.badge.setObjectName("badge")
+        self.badge.setFixedSize(22, 22)
+        self.badge.setAlignment(Qt.AlignCenter)
+
+        # boton cerrar (quitar) - aspa vectorial minimalista
+        self.close_btn = IconButton(close_pixmap("#9aa1a9"),
+                                    close_pixmap("#ffffff"), self)
+        self.close_btn.setObjectName("cardClose")
+        self.close_btn.setFixedSize(24, 24)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.setToolTip("Quitar")
+        self.close_btn.clicked.connect(lambda: self.board.removeRequested.emit(self))
+
+        # boton de ojo (previsualizar) - icono vectorial minimalista
+        self.eye = IconButton(eye_pixmap("#4a5058"),
+                              eye_pixmap("#ffffff"), self)
+        self.eye.setObjectName("cardEye")
+        self.eye.setFixedSize(28, 28)
+        self.eye.setCursor(Qt.PointingHandCursor)
+        self.eye.setToolTip("Previsualizar")
+        self.eye.clicked.connect(lambda: self.board.previewRequested.emit(self))
+
+        self.setCursor(Qt.OpenHandCursor)
+        self._set_name()
+
+        # animaciones reutilizables
+        self._pos_anim = QPropertyAnimation(self, b"pos", self)
+        self._pos_anim.setDuration(ANIM_MS)
+        self._pos_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._blur_anim = QPropertyAnimation(self._shadow, b"blurRadius", self)
+        self._blur_anim.setDuration(150)
+
+        self._place_overlays()
+
+    # ---- apariencia -----------------------------------------------------
+    def _set_name(self):
+        fm = QFontMetrics(self.name.font())
+        self.name.setText(fm.elidedText(
+            os.path.basename(self.path), Qt.ElideMiddle, CARD_W - 26))
+        self.name.setToolTip(self.path)
+
+    def _place_overlays(self):
+        self.badge.move(16, 18)
+        self.close_btn.move(self.width() - self.close_btn.width() - 15, 17)
+        self.eye.move(self.width() - self.eye.width() - 16,
+                      12 + THUMB_H - self.eye.height() - 6)
+
+    def update_thumb(self):
+        if self.base_img is None:
+            self.thumb.setPixmap(placeholder_pixmap())
+        else:
+            self.thumb.setPixmap(image_to_pixmap(self.base_img, self.rotation))
+
+    def update_info(self):
+        pages = self.pages
+        if isinstance(pages, int):
+            eff = len(parse_ranges(self.ranges, pages))
+            txt = f"{eff} pag."
+            if self.ranges:
+                txt += f"  p.{self.ranges}"
+        elif pages is None:
+            txt = "..."
+        else:
+            txt = "error"
+        if self.rotation:
+            txt += f"  ⟳{self.rotation}°"
+        self.info.setText(txt)
+
+    def set_order(self, n):
+        self.badge.setText(str(n))
+
+    def set_selected(self, value):
+        self._selected = value
+        self.setProperty("selected", "true" if value else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def set_dragging(self, value):
+        self._dragging = value
+        if value:
+            self.setCursor(Qt.ClosedHandCursor)
+            self._shadow.setColor(QColor(0, 0, 0, 80))
+            self._shadow.setOffset(0, 10)
+            self._anim_blur(38)
+            self.raise_()
+        else:
+            self.setCursor(Qt.OpenHandCursor)
+            self._shadow.setColor(QColor(0, 0, 0, 45))
+            self._shadow.setOffset(0, 3)
+            self._anim_blur(16)
+
+    def _anim_blur(self, value):
+        self._blur_anim.stop()
+        self._blur_anim.setStartValue(self._shadow.blurRadius())
+        self._blur_anim.setEndValue(value)
+        self._blur_anim.start()
+
+    def animate_to(self, pos: QPoint, animate=True):
+        if animate:
+            self._pos_anim.stop()
+            self._pos_anim.setStartValue(self.pos())
+            self._pos_anim.setEndValue(pos)
+            self._pos_anim.start()
+        else:
+            self.move(pos)
+
+    # ---- eventos --------------------------------------------------------
+    def enterEvent(self, event):
+        if not self._dragging:
+            self._anim_blur(28)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if not self._dragging:
+            self._anim_blur(16)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.board.card_pressed(self, event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            self.board.card_moved(self, event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.board.card_released(self, event)
+
+    def mouseDoubleClickEvent(self, event):
+        self.board.previewRequested.emit(self)
+
+
+# ----------------------------------------------------------------------------
+# Tablero: coloca las tarjetas en una rejilla y las anima al reordenar
+# ----------------------------------------------------------------------------
+class CardBoard(QWidget):
+    filesDropped = Signal(list)
+    orderChanged = Signal()
+    countChanged = Signal()
+    selectionChanged = Signal()
+    previewRequested = Signal(object)
+    removeRequested = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("board")
+        self.setAcceptDrops(True)
+        self.cards = []
+        self._selected = []
+        self._current = None
+        # estado de arrastre
+        self._press_card = None
+        self._drag_card = None
+        self._press_global = QPoint()
+        self._press_offset = QPoint()
+
+    # ---- rejilla --------------------------------------------------------
+    def _cols(self):
+        return max(1, (self.width() - GAP) // (CARD_W + GAP))
+
+    def _slot(self, i, cols):
+        row, col = divmod(i, cols)
+        return QPoint(GAP + col * (CARD_W + GAP), GAP + row * (CARD_H + GAP))
+
+    def relayout(self, animate=True, skip=None):
+        cols = self._cols()
+        for i, card in enumerate(self.cards):
+            card.set_order(i + 1)
+            slot = self._slot(i, cols)
+            if card is skip:
+                continue
+            if card._new:
+                card._new = False
+                card.show()
+                card.move(slot.x(), slot.y() + 28)  # entra deslizando hacia arriba
+            card.animate_to(slot, animate)
+        rows = (len(self.cards) + cols - 1) // cols if self.cards else 0
+        self.setMinimumHeight(GAP + rows * (CARD_H + GAP))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.relayout(animate=False)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.relayout(animate=False)
+
+    # ---- gestion de tarjetas -------------------------------------------
+    def add_card(self, path):
+        card = PdfCard(self, path, next(_id_counter))
+        card.update_info()
+        self.cards.append(card)
+        self.relayout(animate=True)
+        self.countChanged.emit()
+        return card
+
+    def remove_card(self, card):
+        if card not in self.cards:
+            return
+        self.cards.remove(card)
+        if card in self._selected:
+            self._selected.remove(card)
+        # desvanecer y eliminar
+        eff = QGraphicsOpacityEffect(card)
+        card.setGraphicsEffect(eff)
+        anim = QPropertyAnimation(eff, b"opacity", card)
+        anim.setDuration(160)
+        anim.setStartValue(1.0)
+        anim.setEndValue(0.0)
+        anim.finished.connect(card.deleteLater)
+        anim.start()
+        card._fade = anim
+        self.relayout(animate=True)
+        self.countChanged.emit()
+        self.selectionChanged.emit()
+
+    def clear(self):
+        for card in self.cards:
+            card.deleteLater()
+        self.cards = []
+        self._selected = []
+        self._current = None
+        self.relayout(animate=False)
+        self.countChanged.emit()
+        self.selectionChanged.emit()
+
+    def card_by_id(self, cid):
+        for c in self.cards:
+            if c.item_id == cid:
+                return c
+        return None
+
+    def selected_cards(self):
+        return list(self._selected)
+
+    # ---- seleccion ------------------------------------------------------
+    def _select(self, card, ctrl):
+        if ctrl:
+            if card in self._selected:
+                self._selected.remove(card)
+                card.set_selected(False)
+            else:
+                self._selected.append(card)
+                card.set_selected(True)
+        else:
+            if not (card in self._selected and len(self._selected) == 1):
+                for c in self._selected:
+                    c.set_selected(False)
+                self._selected = [card]
+                card.set_selected(True)
+        self._current = card
+        self.selectionChanged.emit()
+
+    def clear_selection(self):
+        for c in self._selected:
+            c.set_selected(False)
+        self._selected = []
+        self.selectionChanged.emit()
+
+    def mousePressEvent(self, event):
+        # click en zona vacia -> deseleccionar
+        self.clear_selection()
+        super().mousePressEvent(event)
+
+    # ---- arrastre de tarjetas ------------------------------------------
+    def card_pressed(self, card, event):
+        self._press_card = card
+        self._drag_card = None
+        self._press_global = event.globalPosition().toPoint()
+        self._press_offset = event.position().toPoint()
+        self._select(card, bool(event.modifiers() & Qt.ControlModifier))
+
+    def card_moved(self, card, event):
+        if self._press_card is not card:
+            return
+        gp = event.globalPosition().toPoint()
+        if self._drag_card is None:
+            if (gp - self._press_global).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._drag_card = card
+            card._pos_anim.stop()
+            card.set_dragging(True)
+        # mover la tarjeta arrastrada siguiendo el cursor
+        card.move(self.mapFromGlobal(gp) - self._press_offset)
+        self._reorder_live(self.mapFromGlobal(gp))
+
+    def card_released(self, card, event):
+        if self._drag_card is card:
+            card.set_dragging(False)
+            self.relayout(animate=True)      # la tarjeta vuela a su hueco
+            self.orderChanged.emit()
+        self._press_card = None
+        self._drag_card = None
+
+    def _reorder_live(self, cursor):
+        drag = self._drag_card
+        others = [c for c in self.cards if c is not drag]
+        cols = self._cols()
+        target = 0
+        for j in range(len(others)):
+            slot = self._slot(j, cols)
+            cx, cy = slot.x() + CARD_W / 2, slot.y() + CARD_H / 2
+            if cursor.y() > cy + CARD_H / 2:
+                target = j + 1
+            elif cursor.y() >= cy - CARD_H / 2 and cursor.x() > cx:
+                target = j + 1
+        new_order = others[:target] + [drag] + others[target:]
+        if new_order != self.cards:
+            self.cards = new_order
+            self.relayout(animate=True, skip=drag)
+
+    # ---- soltar archivos externos --------------------------------------
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        pdfs = _extract_pdfs(event.mimeData())
+        if pdfs:
+            self.filesDropped.emit(pdfs)
+        event.acceptProposedAction()
+
+
+def _extract_pdfs(mime) -> list[str]:
+    paths = []
+    if not mime.hasUrls():
+        return paths
+    for url in mime.urls():
+        p = url.toLocalFile()
+        if p.lower().endswith(".pdf") and os.path.isfile(p):
+            paths.append(p)
+    return paths
+
+
+# ----------------------------------------------------------------------------
+# Previsualizacion de un PDF (dialogo con render en segundo plano)
+# ----------------------------------------------------------------------------
+class PreviewSignals(QObject):
+    page = Signal(int, QImage)
+    done = Signal(int)
+    failed = Signal(str)
+
+
+class PreviewWorker(QRunnable):
+    def __init__(self, path: str, rotation: int, width: int):
+        super().__init__()
+        self.path = path
+        self.rotation = rotation % 360
+        self.width = width
+        self.signals = PreviewSignals()
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    @Slot()
+    def run(self):
+        try:
+            doc = fitz.open(self.path)
+            n = doc.page_count
+            for i in range(n):
+                if self._stop:
+                    break
+                page = doc.load_page(i)
+                if self.rotation:
+                    page.set_rotation((page.rotation + self.rotation) % 360)
+                scale = self.width / page.rect.width
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                img = QImage(
+                    pix.samples, pix.width, pix.height, pix.stride,
+                    QImage.Format_RGB888,
+                ).copy()
+                self.signals.page.emit(i, img)
+            doc.close()
+            self.signals.done.emit(n)
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+
+
+class PreviewDialog(QDialog):
+    def __init__(self, path: str, rotation: int = 0, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Vista previa  -  " + os.path.basename(path))
+        icon_file = resource_path("icon.ico")
+        if os.path.exists(icon_file):
+            self.setWindowIcon(QIcon(icon_file))
+        self.resize(760, 820)
+        self._count = 0
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        self.status = QLabel("Cargando vista previa...")
+        self.status.setObjectName("previewStatus")
+        v.addWidget(self.status)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setObjectName("previewScroll")
+        self.container = QWidget()
+        self.vbox = QVBoxLayout(self.container)
+        self.vbox.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.vbox.setContentsMargins(16, 16, 16, 16)
+        self.vbox.setSpacing(14)
+        self.scroll.setWidget(self.container)
+        v.addWidget(self.scroll, 1)
+
+        self._worker = PreviewWorker(path, rotation, 660)
+        self._worker.signals.page.connect(self._add_page)
+        self._worker.signals.done.connect(self._done)
+        self._worker.signals.failed.connect(self._failed)
+        QThreadPool.globalInstance().start(self._worker)
+
+    @Slot(int, QImage)
+    def _add_page(self, index, img):
+        lbl = QLabel()
+        lbl.setPixmap(QPixmap.fromImage(img))
+        lbl.setAlignment(Qt.AlignHCenter)
+        lbl.setObjectName("previewPage")
+        self.vbox.addWidget(lbl)
+        self._count += 1
+        self.status.setText(f"Pagina {self._count}")
+
+    @Slot(int)
+    def _done(self, n):
+        self.status.setText(f"{n} pagina{'s' if n != 1 else ''}")
+
+    @Slot(str)
+    def _failed(self, msg):
+        self.status.setText("No se pudo previsualizar: " + msg)
+
+    def closeEvent(self, event):
+        self._worker.stop()
+        super().closeEvent(event)
+
+
+# ----------------------------------------------------------------------------
+# Zona vacia (estado inicial) que acepta archivos soltados
+# ----------------------------------------------------------------------------
+class DropZone(QFrame):
+    filesDropped = Signal(list)
+    selectClicked = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setObjectName("dropzone")
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignCenter)
+        layout.setSpacing(18)
+
+        title = QLabel("Arrastra y suelta tus archivos PDF aqui")
+        title.setAlignment(Qt.AlignCenter)
+        title.setObjectName("dzTitle")
+
+        sub = QLabel("o")
+        sub.setAlignment(Qt.AlignCenter)
+        sub.setObjectName("dzSub")
+
+        btn = QPushButton("Seleccionar archivos PDF")
+        btn.setObjectName("primary")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.clicked.connect(self.selectClicked.emit)
+
+        wrap = QHBoxLayout()
+        wrap.addStretch()
+        wrap.addWidget(btn)
+        wrap.addStretch()
+
+        layout.addStretch()
+        layout.addWidget(title)
+        layout.addWidget(sub)
+        layout.addLayout(wrap)
+        layout.addStretch()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        pdfs = _extract_pdfs(event.mimeData())
+        if pdfs:
+            self.filesDropped.emit(pdfs)
+        event.acceptProposedAction()
+
+
+# ----------------------------------------------------------------------------
+# Ventana principal
+# ----------------------------------------------------------------------------
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Unir PDF")
+        icon_file = resource_path("icon.ico")
+        if os.path.exists(icon_file):
+            self.setWindowIcon(QIcon(icon_file))
+        self.resize(980, 720)
+        self.pool = QThreadPool.globalInstance()
+        self._merging = False
+
+        # ---- barra superior: logo + titulo + marca -------------------------
+        header = QWidget()
+        header.setObjectName("header")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(20, 12, 20, 12)
+        hl.setSpacing(10)
+
+        logo = QLabel()
+        icon_png = resource_path("icon.ico")
+        if os.path.exists(icon_png):
+            logo.setPixmap(QIcon(icon_png).pixmap(28, 28))
+        title = QLabel("Unir PDF")
+        title.setObjectName("appTitle")
+
+        # marca profesional: "by · LUCAS CORBO" en una pastilla sutil
+        brand = QFrame()
+        brand.setObjectName("brand")
+        bl = QHBoxLayout(brand)
+        bl.setContentsMargins(14, 5, 14, 5)
+        bl.setSpacing(7)
+        brand_by = QLabel("by")
+        brand_by.setObjectName("brandBy")
+        brand_dot = QLabel("·")
+        brand_dot.setObjectName("brandDot")
+        brand_name = QLabel("LUCAS CORBO")
+        brand_name.setObjectName("brandName")
+        bl.addWidget(brand_by)
+        bl.addWidget(brand_dot)
+        bl.addWidget(brand_name)
+
+        hl.addWidget(logo)
+        hl.addWidget(title)
+        hl.addStretch()
+        hl.addWidget(brand)
+
+        # ---- barra de herramientas -----------------------------------------
+        toolbar = QWidget()
+        toolbar.setObjectName("toolbar")
+        tl = QHBoxLayout(toolbar)
+        tl.setContentsMargins(18, 8, 18, 8)
+        tl.setSpacing(8)
+
+        def tool_button(text, style_name):
+            b = QPushButton(text)
+            b.setObjectName(style_name)
+            b.setCursor(Qt.PointingHandCursor)
+            return b
+
+        self.add_btn = tool_button("+  Anadir archivos", "toolAdd")
+        self.remove_btn = tool_button("Quitar", "toolDanger")
+        self.clear_btn = tool_button("Vaciar", "toolDanger")
+        self.rot_left_btn = tool_button("Rotar izq.", "toolRotate")
+        self.rot_left_btn.setIcon(QIcon(rotate_pixmap("#2d5f9e", clockwise=False)))
+        self.rot_right_btn = tool_button("Rotar der.", "toolRotate")
+        self.rot_right_btn.setIcon(QIcon(rotate_pixmap("#2d5f9e", clockwise=True)))
+        self.range_btn = tool_button("Rango de paginas...", "toolRange")
+
+        sep = QFrame()
+        sep.setObjectName("sep")
+        sep.setFrameShape(QFrame.VLine)
+
+        tl.addWidget(self.add_btn)
+        tl.addWidget(self.remove_btn)
+        tl.addWidget(self.clear_btn)
+        tl.addWidget(sep)
+        tl.addWidget(self.rot_left_btn)
+        tl.addWidget(self.rot_right_btn)
+        tl.addWidget(self.range_btn)
+        tl.addStretch()
+
+        # ---- centro: pila (zona vacia / tablero con scroll) ----------------
+        self.dropzone = DropZone()
+        self.board = CardBoard()
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("boardScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(self.board)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.dropzone)   # 0
+        self.stack.addWidget(self.scroll)     # 1
+
+        # ---- barra inferior -------------------------------------------------
+        footer = QWidget()
+        footer.setObjectName("footer")
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(18, 12, 18, 12)
+        self.info = QLabel("0 archivos")
+        self.info.setObjectName("info")
+        self.merge_btn = QPushButton("Unir PDF")
+        self.merge_btn.setObjectName("primary")
+        self.merge_btn.setCursor(Qt.PointingHandCursor)
+        self.merge_btn.setMinimumWidth(160)
+        fl.addWidget(self.info)
+        fl.addStretch()
+        fl.addWidget(self.merge_btn)
+
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        cl.addWidget(header)
+        cl.addWidget(toolbar)
+        cl.addWidget(self.stack, 1)
+        cl.addWidget(footer)
+        self.setCentralWidget(central)
+
+        # ---- conexiones -----------------------------------------------------
+        self.add_btn.clicked.connect(self.pick_files)
+        self.remove_btn.clicked.connect(self.remove_selected)
+        self.clear_btn.clicked.connect(self.clear_all)
+        self.rot_left_btn.clicked.connect(lambda: self.rotate_selected(-90))
+        self.rot_right_btn.clicked.connect(lambda: self.rotate_selected(90))
+        self.range_btn.clicked.connect(self.set_range_selected)
+        self.merge_btn.clicked.connect(self.merge)
+        self.dropzone.selectClicked.connect(self.pick_files)
+        self.dropzone.filesDropped.connect(self.add_files)
+        self.board.filesDropped.connect(self.add_files)
+        self.board.orderChanged.connect(self._update_info)
+        self.board.countChanged.connect(self._on_count_changed)
+        self.board.selectionChanged.connect(self._update_state)
+        self.board.previewRequested.connect(self.preview_card)
+        self.board.removeRequested.connect(self.remove_card)
+
+        self.setStyleSheet(STYLE)
+        self._update_state()
+
+    # ------------------------------------------------------------------ files
+    def pick_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Selecciona archivos PDF", "", "Archivos PDF (*.pdf)"
+        )
+        if paths:
+            self.add_files(paths)
+
+    def add_files(self, paths):
+        for path in paths:
+            if not path.lower().endswith(".pdf"):
+                continue
+            card = self.board.add_card(path)
+            worker = ThumbWorker(card.item_id, path)
+            worker.signals.done.connect(self._thumb_ready)
+            worker.signals.failed.connect(self._thumb_failed)
+            self.pool.start(worker)
+        self._update_state()
+
+    def remove_selected(self):
+        for card in self.board.selected_cards():
+            self.board.remove_card(card)
+        self._update_state()
+
+    def remove_card(self, card):
+        self.board.remove_card(card)
+        self._update_state()
+
+    def clear_all(self):
+        self.board.clear()
+        self._update_state()
+
+    # --------------------------------------------------------------- thumbs
+    @Slot(int, QImage, int)
+    def _thumb_ready(self, item_id, img, n_pages):
+        card = self.board.card_by_id(item_id)
+        if card is None:
+            return
+        card.base_img = img
+        card.pages = n_pages
+        card.update_thumb()
+        card.update_info()
+        self._update_info()
+
+    @Slot(int, str)
+    def _thumb_failed(self, item_id, msg):
+        card = self.board.card_by_id(item_id)
+        if card is None:
+            return
+        card.pages = "?"
+        card.update_info()
+
+    # ------------------------------------------------------------- rotate/range
+    def rotate_selected(self, delta):
+        cards = self.board.selected_cards()
+        if not cards:
+            QMessageBox.information(self, "Rotar",
+                                    "Selecciona una o varias tarjetas para rotarlas.")
+            return
+        for card in cards:
+            card.rotation = (card.rotation + delta) % 360
+            card.update_thumb()
+            card.update_info()
+
+    def set_range_selected(self):
+        cards = self.board.selected_cards()
+        if not cards:
+            QMessageBox.information(self, "Rango de paginas",
+                                    "Selecciona una tarjeta para elegir su rango.")
+            return
+        ref = cards[0]
+        total_txt = f" (1-{ref.pages})" if isinstance(ref.pages, int) else ""
+        text, ok = QInputDialog.getText(
+            self, "Rango de paginas",
+            f"Paginas a incluir{total_txt}. Ej: 1-3,5  |  vacio = todas:",
+            text=ref.ranges or "",
+        )
+        if not ok:
+            return
+        text = text.strip()
+        if text:
+            try:
+                for part in text.split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if "-" in part:
+                        a, b = part.split("-", 1)
+                        int(a); int(b)
+                    else:
+                        int(part)
+            except ValueError:
+                QMessageBox.warning(self, "Rango invalido",
+                                    "Formato no valido. Usa numeros y guiones, ej: 1-3,5")
+                return
+        for card in cards:
+            card.ranges = text or None
+            card.update_info()
+        self._update_info()
+
+    # ------------------------------------------------------------- preview
+    def preview_card(self, card):
+        if card is None:
+            return
+        PreviewDialog(card.path, card.rotation, self).exec()
+
+    # --------------------------------------------------------------- estado
+    def _on_count_changed(self):
+        self._update_state()
+        self._update_info()
+
+    def _update_info(self):
+        cards = self.board.cards
+        total = 0
+        for c in cards:
+            if isinstance(c.pages, int):
+                total += len(parse_ranges(c.ranges, c.pages))
+        n = len(cards)
+        if n == 0:
+            self.info.setText("0 archivos")
+        else:
+            self.info.setText(
+                f"{n} archivo{'s' if n != 1 else ''}  -  {total} paginas en total")
+
+    def _update_state(self):
+        n = len(self.board.cards)
+        sel = len(self.board.selected_cards())
+        self.stack.setCurrentIndex(1 if n else 0)
+        self.merge_btn.setEnabled(n >= 2 and not self._merging)
+        self.remove_btn.setEnabled(sel > 0)
+        self.clear_btn.setEnabled(n > 0)
+        self.rot_left_btn.setEnabled(sel > 0)
+        self.rot_right_btn.setEnabled(sel > 0)
+        self.range_btn.setEnabled(sel > 0)
+
+    # ------------------------------------------------------------------ merge
+    def merge(self):
+        cards = self.board.cards
+        if len(cards) < 2:
+            QMessageBox.information(self, "Unir PDF",
+                                    "Anade al menos 2 archivos PDF para poder unirlos.")
+            return
+        first_dir = os.path.dirname(cards[0].path)
+        default_out = os.path.join(first_dir, "documento_unido.pdf")
+        out, _ = QFileDialog.getSaveFileName(
+            self, "Guardar PDF unido", default_out, "Archivos PDF (*.pdf)")
+        if not out:
+            return
+        if not out.lower().endswith(".pdf"):
+            out += ".pdf"
+
+        specs = [{"path": c.path, "rotation": c.rotation, "ranges": c.ranges}
+                 for c in cards]
+        self._merging = True
+        self.merge_btn.setEnabled(False)
+        self.merge_btn.setText("Uniendo...")
+
+        worker = MergeWorker(specs, out)
+        worker.signals.done.connect(self._merge_done)
+        worker.signals.failed.connect(self._merge_failed)
+        self.pool.start(worker)
+
+    @Slot(str)
+    def _merge_done(self, out):
+        self._merging = False
+        self.merge_btn.setText("Unir PDF")
+        self._update_state()
+        box = QMessageBox(self)
+        box.setWindowTitle("Listo")
+        box.setIcon(QMessageBox.Information)
+        box.setText("Los PDF se unieron correctamente.")
+        box.setInformativeText(out)
+        open_btn = box.addButton("Abrir carpeta", QMessageBox.AcceptRole)
+        box.addButton("Cerrar", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == open_btn:
+            os.startfile(os.path.dirname(out))
+
+    @Slot(str)
+    def _merge_failed(self, msg):
+        self._merging = False
+        self.merge_btn.setText("Unir PDF")
+        self._update_state()
+        QMessageBox.critical(self, "Error al unir",
+                             f"No se pudieron unir los archivos:\n\n{msg}")
+
+
+# ----------------------------------------------------------------------------
+# Estilos (QSS)
+# ----------------------------------------------------------------------------
+STYLE = f"""
+QMainWindow, QWidget {{
+    background: #ffffff;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    color: #33383f;
+}}
+QLabel {{ background: transparent; }}
+#header {{ background: #ffffff; border-bottom: 1px solid #e8ebee; }}
+#appTitle {{ font-size: 20px; font-weight: 700; color: #23282e; letter-spacing: -0.3px; }}
+#brand {{
+    background: #f2f8f5;
+    border: 1px solid #dce9e2;
+    border-radius: 15px;
+}}
+#brandBy {{ font-size: 11px; font-style: italic; color: #93a09a; background: transparent; }}
+#brandDot {{ font-size: 11px; color: #b9c8c1; background: transparent; }}
+#brandName {{
+    font-size: 12px; font-weight: 700; color: {ACCENT};
+    letter-spacing: 2px; background: transparent;
+}}
+#toolbar {{ background: #ffffff; border-bottom: 1px solid #e8ebee; }}
+#sep {{ color: #e0e3e7; margin: 2px 4px; }}
+#footer {{ background: #fafbfc; border-top: 1px solid #e8ebee; }}
+#info {{ color: #7a828c; font-size: 13px; }}
+
+QPushButton#primary {{
+    background: {ACCENT}; color: white; border: none; border-radius: 8px;
+    padding: 10px 24px; font-size: 14px; font-weight: 600;
+}}
+QPushButton#primary:hover {{ background: {ACCENT_DARK}; }}
+QPushButton#primary:pressed {{ background: #083a29; }}
+QPushButton#primary:disabled {{ background: #b9d2c7; }}
+QPushButton#secondary {{
+    background: #ffffff; color: #4a5058; border: 1px solid #d8dde2;
+    border-radius: 8px; padding: 7px 14px; font-size: 13px;
+}}
+QPushButton#secondary:hover {{ background: #f4f6f8; border-color: #c6cdd4; }}
+QPushButton#secondary:pressed {{ background: #eceff2; }}
+QPushButton#secondary:disabled {{ color: #c3c9cf; border-color: #edeff2; }}
+
+/* --- botones de la barra de herramientas, con color por accion --- */
+QPushButton#toolAdd {{
+    background: {ACCENT}; color: white; border: none;
+    border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 600;
+}}
+QPushButton#toolAdd:hover {{ background: {ACCENT_DARK}; }}
+QPushButton#toolAdd:pressed {{ background: #083a29; }}
+
+QPushButton#toolDanger {{
+    background: #fdeeee; color: #b8352f; border: 1px solid #f2cfcd;
+    border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+}}
+QPushButton#toolDanger:hover {{ background: #f9dbd9; border-color: #e8b3b0; }}
+QPushButton#toolDanger:pressed {{ background: #f3c6c3; }}
+QPushButton#toolDanger:disabled {{
+    background: #f7f8f9; color: #c3c9cf; border-color: #edeff2;
+}}
+
+QPushButton#toolRotate {{
+    background: #eaf1fb; color: #2d5f9e; border: 1px solid #cdddf1;
+    border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+}}
+QPushButton#toolRotate:hover {{ background: #dbe8f7; border-color: #b3cbe8; }}
+QPushButton#toolRotate:pressed {{ background: #c9dcf2; }}
+QPushButton#toolRotate:disabled {{
+    background: #f7f8f9; color: #c3c9cf; border-color: #edeff2;
+}}
+
+QPushButton#toolRange {{
+    background: #f1ecfa; color: #6d4fa1; border: 1px solid #ddd1f0;
+    border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+}}
+QPushButton#toolRange:hover {{ background: #e6ddf5; border-color: #c9b8e6; }}
+QPushButton#toolRange:pressed {{ background: #d9ccf0; }}
+QPushButton#toolRange:disabled {{
+    background: #f7f8f9; color: #c3c9cf; border-color: #edeff2;
+}}
+
+#dropzone {{
+    background: #fbfcfd; border: 2px dashed #c9d0d8; border-radius: 12px; margin: 24px;
+}}
+#dzTitle {{ font-size: 18px; color: #545b64; font-weight: 600; }}
+#dzSub {{ font-size: 14px; color: #9aa1a9; }}
+
+#boardScroll {{ border: none; background: #f6f8fa; }}
+#board {{ background: #f6f8fa; }}
+
+#card {{
+    background: #ffffff;
+    border: 1px solid #e6e9ec;
+    border-radius: 12px;
+}}
+#card[selected="true"] {{
+    border: 2px solid {ACCENT};
+    background: #f4faf7;
+}}
+#thumb {{ background: transparent; }}
+#cardName {{ font-size: 12px; font-weight: 600; color: #3b414a; }}
+#cardInfo {{ font-size: 11px; color: #8a919b; }}
+#badge {{
+    background: {ACCENT}; color: white; font-size: 11px; font-weight: 700;
+    border-radius: 11px;
+}}
+QPushButton#cardClose {{
+    background: transparent; border: none; border-radius: 12px;
+}}
+QPushButton#cardClose:hover {{ background: #e5484d; }}
+QPushButton#cardEye {{
+    background: rgba(255,255,255,0.94); border: 1px solid #dfe3e7;
+    border-radius: 14px;
+}}
+QPushButton#cardEye:hover {{ background: {ACCENT}; border-color: {ACCENT}; }}
+
+#previewStatus {{
+    background: {ACCENT}; color: white; font-size: 13px; font-weight: 600; padding: 8px 16px;
+}}
+#previewScroll {{ background: #eef1f4; border: none; }}
+QLabel#previewPage {{ border: 1px solid #cfd4da; background: white; }}
+
+QScrollBar:vertical {{ background: transparent; width: 12px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: #c7ced6; border-radius: 6px; min-height: 30px; }}
+QScrollBar::handle:vertical:hover {{ background: #aab3bd; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
+"""
+
+
+def main():
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "LucasCorbo.UnirPDF.1")
+    except Exception:
+        pass
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("Unir PDF")
+    app.setFont(QFont("Segoe UI", 10))
+    icon_file = resource_path("icon.ico")
+    if os.path.exists(icon_file):
+        app.setWindowIcon(QIcon(icon_file))
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

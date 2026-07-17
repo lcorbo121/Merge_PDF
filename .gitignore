@@ -1,0 +1,14 @@
+# Artefactos de compilacion (se regeneran con empaquetar.bat)
+build/
+dist/
+Instalador_UnirPDF/
+__pycache__/
+*.pyc
+
+# Entornos virtuales
+venv/
+.venv/
+
+# Archivos temporales
+*.tmp
+_*.png
