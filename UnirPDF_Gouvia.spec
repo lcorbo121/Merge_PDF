@@ -5,7 +5,7 @@ a = Analysis(
     ['app.py'],
     pathex=[],
     binaries=[],
-    datas=[('icon.ico', '.'), ('gouvia/theme.json', '.'), ('gouvia/gouvia_logo.png', '.')],
+    datas=[('gouvia/icon_gouvia.ico', '.'), ('gouvia/theme.json', '.'), ('gouvia/gouvia_logo.png', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -35,5 +35,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['icon.ico'],
+    icon=['gouvia\\icon_gouvia.ico'],
 )

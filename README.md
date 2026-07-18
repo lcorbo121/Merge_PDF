@@ -22,6 +22,12 @@ Inspirada en la función *"Unir PDF"* de iLovePDF, pero como app nativa de Windo
 - 👁️ **Previsualizar** cualquier PDF completo (botón de ojo o doble clic), con render de páginas en segundo plano.
 - 🔄 **Rotar** las páginas de uno o varios archivos (±90°, la miniatura gira al instante).
 - 📑 **Rango de páginas por archivo** (ej. `1-3,5`) para incluir solo las páginas que quieras.
+- 🖼️ **Imagen a PDF**: añade JPG/PNG/BMP/WebP/TIFF/GIF como tarjetas — se convierten
+  automáticamente en páginas PDF al unir (también por arrastrar y soltar). Una sola
+  imagen basta para generar un PDF.
+- ✂️ **Dividir PDF** (como iLovePDF): por rangos personalizados (`1-3,4-7`), en partes
+  iguales cada N páginas, o extrayendo cada página como PDF individual — con resumen
+  en vivo y nombres descriptivos (`documento_paginas_1-3.pdf`).
 - 🗑️ Quitar archivos individualmente (✕ en cada tarjeta) o vaciar todo.
 - 📄 **Unir** todo en un único PDF respetando orden, rotaciones y rangos.
 - 🎨 Interfaz profesional en verde navy, iconos vectoriales dibujados a mano (nítidos en HiDPI) y barra de herramientas con color por tipo de acción.
@@ -66,7 +72,18 @@ Instalador_UnirPDF\
 
 En el equipo destino (Windows 10/11) basta con ejecutar `Instalar.bat`: copia la app a `%LOCALAPPDATA%\Programs\UnirPDF`, crea accesos directos en el Escritorio y el Menú Inicio, y la registra en *Agregar o quitar programas*. **No requiere admin ni Python.**
 
-> Los binarios (`dist/`, `build/`, `Instalador_UnirPDF/`) no se versionan en git; se regeneran con `empaquetar.bat`.
+> Los binarios (`dist/`, `build/`, `Instalador_UnirPDF/`, `Instalador_Gouvia/`) no se versionan en git; se regeneran con los scripts `empaquetar*.bat`.
+
+## 🏢 Ediciones corporativas (sistema de temas)
+
+La app soporta **temas** mediante un `theme.json` empaquetado dentro del `.exe`
+(colores, logo del encabezado, marca de agua del tablero, icono, título y crédito).
+Sin `theme.json`, se usa el tema verde por defecto.
+
+Incluida: la **edición Gouvia SA** (`gouvia/`), con los colores de la marca
+(turquesa/azul/naranja), su logo como marca de agua, icono propio e instalador
+independiente. Se genera con **`empaquetar_gouvia.bat`** → `Instalador_Gouvia\`.
+Ambas ediciones pueden convivir instaladas en el mismo equipo.
 
 ## 🧠 Cómo está hecho
 

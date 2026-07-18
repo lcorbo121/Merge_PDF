@@ -14,6 +14,7 @@ Tecnologia: Python + PySide6 (Qt) + PyMuPDF (miniaturas) + pypdf (fusion).
 
 import sys
 import os
+import io
 import math
 import itertools
 
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
     QLabel, QFileDialog, QMessageBox, QFrame, QInputDialog, QDialog, QScrollArea,
     QStackedWidget, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
+    QRadioButton, QLineEdit, QSpinBox,
 )
 
 def resource_path(name: str) -> str:
@@ -87,6 +89,15 @@ ANIM_MS = 220             # duracion de las animaciones de reordenamiento
 
 # contador global para asignar un id estable a cada tarjeta
 _id_counter = itertools.count(1)
+
+# formatos de imagen que se convierten automaticamente a PDF
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif")
+SUPPORTED_EXTS = (".pdf",) + IMAGE_EXTS
+
+
+def is_image(path: str) -> bool:
+    return path.lower().endswith(IMAGE_EXTS)
+
 
 _WM_CACHE = "?"           # cache perezosa del pixmap de marca de agua
 
@@ -176,7 +187,15 @@ class MergeWorker(QRunnable):
         writer = PdfWriter()
         try:
             for spec in self.specs:
-                reader = PdfReader(spec["path"])
+                path = spec["path"]
+                if is_image(path):
+                    # convertir la imagen a un PDF de una pagina (en memoria)
+                    img_doc = fitz.open(path)
+                    pdf_bytes = img_doc.convert_to_pdf()
+                    img_doc.close()
+                    reader = PdfReader(io.BytesIO(pdf_bytes))
+                else:
+                    reader = PdfReader(path)
                 if reader.is_encrypted:
                     reader.decrypt("")
                 total = len(reader.pages)
@@ -191,6 +210,78 @@ class MergeWorker(QRunnable):
                 writer.write(fh)
             writer.close()
             self.signals.done.emit(self.output)
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+
+
+def parse_split_ranges(spec: str, total: int) -> list[list[int]]:
+    """Convierte "1-3,5,7-9" en partes separadas: [[0,1,2],[4],[6,7,8]].
+
+    Cada tramo separado por coma se convierte en un PDF independiente.
+    """
+    parts = []
+    for chunk in str(spec).split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "-" in chunk:
+            a, b = chunk.split("-", 1)
+            start, end = int(a), int(b)
+            if start > end:
+                start, end = end, start
+            pages = [p - 1 for p in range(start, end + 1) if 1 <= p <= total]
+        else:
+            p = int(chunk)
+            pages = [p - 1] if 1 <= p <= total else []
+        if pages:
+            parts.append(pages)
+    return parts
+
+
+class SplitSignals(QObject):
+    done = Signal(list)                 # rutas de los PDFs generados
+    failed = Signal(str)
+
+
+class SplitWorker(QRunnable):
+    """Divide un PDF en varios archivos segun una lista de partes."""
+
+    def __init__(self, path: str, parts: list[list[int]], out_dir: str,
+                 base: str, single_pages: bool):
+        super().__init__()
+        self.path = path
+        self.parts = parts
+        self.out_dir = out_dir
+        self.base = base
+        self.single_pages = single_pages   # nombrar como pagina suelta
+        self.signals = SplitSignals()
+
+    @Slot()
+    def run(self):
+        try:
+            reader = PdfReader(self.path)
+            if reader.is_encrypted:
+                reader.decrypt("")
+            outputs = []
+            for part in self.parts:
+                writer = PdfWriter()
+                for idx in part:
+                    writer.add_page(reader.pages[idx])
+                if self.single_pages or len(part) == 1:
+                    name = f"{self.base}_pagina_{part[0] + 1}.pdf"
+                else:
+                    name = f"{self.base}_paginas_{part[0] + 1}-{part[-1] + 1}.pdf"
+                out = os.path.join(self.out_dir, name)
+                # evitar sobrescribir silenciosamente
+                n = 2
+                while os.path.exists(out):
+                    out = os.path.join(self.out_dir, name[:-4] + f"_{n}.pdf")
+                    n += 1
+                with open(out, "wb") as fh:
+                    writer.write(fh)
+                writer.close()
+                outputs.append(out)
+            self.signals.done.emit(outputs)
         except Exception as exc:
             self.signals.failed.emit(str(exc))
 
@@ -337,6 +428,57 @@ def rotate_pixmap(color: str, clockwise: bool = True, size: int = 16) -> QPixmap
     if not clockwise:
         pm = pm.transformed(QTransform().scale(-1, 1))
         pm.setDevicePixelRatio(2)
+    return pm
+
+
+def image_pixmap(color: str, size: int = 16) -> QPixmap:
+    """Icono de imagen: marco con montana y sol."""
+    pm = _blank(size)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.5)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    frame = QRectF(2, 3, size - 4, size - 6)
+    p.drawRoundedRect(frame, 2.5, 2.5)
+    p.setClipRect(frame.adjusted(1, 1, -1, -1))
+    # sol
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(QPointF(size * 0.38, size * 0.42), 1.7, 1.7)
+    # montanas
+    path = QPainterPath()
+    path.moveTo(2, size - 3)
+    path.lineTo(size * 0.42, size * 0.52)
+    path.lineTo(size * 0.60, size * 0.70)
+    path.lineTo(size * 0.74, size * 0.56)
+    path.lineTo(size - 2, size - 3)
+    path.closeSubpath()
+    p.drawPath(path)
+    p.end()
+    return pm
+
+
+def split_pixmap(color: str, size: int = 16) -> QPixmap:
+    """Icono de dividir: dos mitades de pagina separadas con linea de corte."""
+    pm = _blank(size)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.5)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    # dos mitades separadas
+    p.drawRoundedRect(QRectF(2, 3, size / 2 - 4, size - 6), 2, 2)
+    p.drawRoundedRect(QRectF(size / 2 + 2, 3, size / 2 - 4, size - 6), 2, 2)
+    # linea de corte punteada al centro
+    pen2 = QPen(QColor(color))
+    pen2.setWidthF(1.3)
+    pen2.setStyle(Qt.DashLine)
+    p.setPen(pen2)
+    p.drawLine(QPointF(size / 2, 1.5), QPointF(size / 2, size - 1.5))
+    p.end()
     return pm
 
 
@@ -745,12 +887,13 @@ class CardBoard(QWidget):
 
 
 def _extract_pdfs(mime) -> list[str]:
+    """Rutas de PDFs e imagenes soltadas sobre la ventana."""
     paths = []
     if not mime.hasUrls():
         return paths
     for url in mime.urls():
         p = url.toLocalFile()
-        if p.lower().endswith(".pdf") and os.path.isfile(p):
+        if p.lower().endswith(SUPPORTED_EXTS) and os.path.isfile(p):
             paths.append(p)
     return paths
 
@@ -780,6 +923,11 @@ class PreviewWorker(QRunnable):
     def run(self):
         try:
             doc = fitz.open(self.path)
+            if is_image(self.path):
+                # pasar la imagen a PDF para poder rotar/paginar igual
+                pdf_bytes = doc.convert_to_pdf()
+                doc.close()
+                doc = fitz.open("pdf", pdf_bytes)
             n = doc.page_count
             for i in range(n):
                 if self._stop:
@@ -873,7 +1021,7 @@ class DropZone(QFrame):
         layout.setAlignment(Qt.AlignCenter)
         layout.setSpacing(18)
 
-        title = QLabel("Arrastra y suelta tus archivos PDF aqui")
+        title = QLabel("Arrastra y suelta tus archivos PDF o imagenes aqui")
         title.setAlignment(Qt.AlignCenter)
         title.setObjectName("dzTitle")
 
@@ -914,6 +1062,108 @@ class DropZone(QFrame):
     def paintEvent(self, event):
         super().paintEvent(event)
         paint_watermark(self)
+
+
+# ----------------------------------------------------------------------------
+# Dialogo Dividir PDF (como ilovepdf: rangos, fijo cada N, extraer paginas)
+# ----------------------------------------------------------------------------
+class SplitDialog(QDialog):
+    def __init__(self, path: str, total_pages: int, parent=None):
+        super().__init__(parent)
+        self.path = path
+        self.total = total_pages
+        self.setWindowTitle("Dividir PDF  -  " + os.path.basename(path))
+        icon_file = resource_path(APP_ICON)
+        if os.path.exists(icon_file):
+            self.setWindowIcon(QIcon(icon_file))
+        self.setMinimumWidth(440)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(22, 20, 22, 18)
+        v.setSpacing(12)
+
+        info = QLabel(f"El documento tiene {total_pages} paginas. Elige como dividirlo:")
+        info.setObjectName("splitInfo")
+        v.addWidget(info)
+
+        # modo 1: rangos personalizados
+        self.rb_ranges = QRadioButton("Dividir por rangos personalizados")
+        self.rb_ranges.setChecked(True)
+        self.ed_ranges = QLineEdit()
+        self.ed_ranges.setPlaceholderText(f"Ej: 1-3,4-{total_pages}   (cada tramo sera un PDF)")
+        v.addWidget(self.rb_ranges)
+        v.addWidget(self.ed_ranges)
+
+        # modo 2: rango fijo cada N paginas
+        self.rb_fixed = QRadioButton("Dividir en partes iguales, cada")
+        row = QHBoxLayout()
+        self.sp_n = QSpinBox()
+        self.sp_n.setRange(1, max(1, total_pages))
+        self.sp_n.setValue(1)
+        lbl_n = QLabel("paginas")
+        row.addWidget(self.rb_fixed)
+        row.addWidget(self.sp_n)
+        row.addWidget(lbl_n)
+        row.addStretch()
+        v.addLayout(row)
+
+        # modo 3: extraer todas las paginas
+        self.rb_all = QRadioButton("Extraer todas las paginas (un PDF por pagina)")
+        v.addWidget(self.rb_all)
+
+        self.summary = QLabel("")
+        self.summary.setObjectName("splitSummary")
+        v.addWidget(self.summary)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel = QPushButton("Cancelar")
+        cancel.setObjectName("secondary")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("Dividir PDF")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self.accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        v.addLayout(btns)
+
+        # resumen en vivo
+        self.rb_ranges.toggled.connect(self._update_summary)
+        self.rb_fixed.toggled.connect(self._update_summary)
+        self.rb_all.toggled.connect(self._update_summary)
+        self.ed_ranges.textChanged.connect(self._update_summary)
+        self.sp_n.valueChanged.connect(self._update_summary)
+        self._update_summary()
+
+    def _compute_parts(self):
+        """Devuelve (partes, es_paginas_sueltas) segun el modo elegido."""
+        if self.rb_all.isChecked():
+            return [[i] for i in range(self.total)], True
+        if self.rb_fixed.isChecked():
+            n = self.sp_n.value()
+            pages = list(range(self.total))
+            return [pages[i:i + n] for i in range(0, self.total, n)], n == 1
+        # rangos personalizados
+        try:
+            parts = parse_split_ranges(self.ed_ranges.text(), self.total)
+        except ValueError:
+            return None, False
+        return parts, False
+
+    def _update_summary(self, *args):
+        self.ed_ranges.setEnabled(self.rb_ranges.isChecked())
+        self.sp_n.setEnabled(self.rb_fixed.isChecked())
+        parts, _ = self._compute_parts()
+        if parts is None:
+            self.summary.setText("⚠ Formato no valido. Usa numeros y guiones, ej: 1-3,4-6")
+        elif not parts:
+            self.summary.setText("Escribe los rangos de paginas para dividir.")
+        else:
+            self.summary.setText(
+                f"Se generaran {len(parts)} archivo{'s' if len(parts) != 1 else ''} PDF.")
+
+    def result_parts(self):
+        return self._compute_parts()
 
 
 # ----------------------------------------------------------------------------
@@ -1003,6 +1253,8 @@ class MainWindow(QMainWindow):
             return b
 
         self.add_btn = tool_button("+  Anadir archivos", "toolAdd")
+        self.image_btn = tool_button("Imagen a PDF", "toolImage")
+        self.image_btn.setIcon(QIcon(image_pixmap("#b03d72")))
         self.remove_btn = tool_button("Quitar", "toolDanger")
         self.clear_btn = tool_button("Vaciar", "toolDanger")
         self.rot_left_btn = tool_button("Rotar izq.", "toolRotate")
@@ -1010,18 +1262,22 @@ class MainWindow(QMainWindow):
         self.rot_right_btn = tool_button("Rotar der.", "toolRotate")
         self.rot_right_btn.setIcon(QIcon(rotate_pixmap("#2d5f9e", clockwise=True)))
         self.range_btn = tool_button("Rango de paginas...", "toolRange")
+        self.split_btn = tool_button("Dividir PDF", "toolSplit")
+        self.split_btn.setIcon(QIcon(split_pixmap("#197c8c")))
 
         sep = QFrame()
         sep.setObjectName("sep")
         sep.setFrameShape(QFrame.VLine)
 
         tl.addWidget(self.add_btn)
+        tl.addWidget(self.image_btn)
         tl.addWidget(self.remove_btn)
         tl.addWidget(self.clear_btn)
         tl.addWidget(sep)
         tl.addWidget(self.rot_left_btn)
         tl.addWidget(self.rot_right_btn)
         tl.addWidget(self.range_btn)
+        tl.addWidget(self.split_btn)
         tl.addStretch()
 
         # ---- centro: pila (zona vacia / tablero con scroll) ----------------
@@ -1064,11 +1320,13 @@ class MainWindow(QMainWindow):
 
         # ---- conexiones -----------------------------------------------------
         self.add_btn.clicked.connect(self.pick_files)
+        self.image_btn.clicked.connect(self.pick_images)
         self.remove_btn.clicked.connect(self.remove_selected)
         self.clear_btn.clicked.connect(self.clear_all)
         self.rot_left_btn.clicked.connect(lambda: self.rotate_selected(-90))
         self.rot_right_btn.clicked.connect(lambda: self.rotate_selected(90))
         self.range_btn.clicked.connect(self.set_range_selected)
+        self.split_btn.clicked.connect(self.split_selected)
         self.merge_btn.clicked.connect(self.merge)
         self.dropzone.selectClicked.connect(self.pick_files)
         self.dropzone.filesDropped.connect(self.add_files)
@@ -1085,14 +1343,24 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ files
     def pick_files(self):
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Selecciona archivos PDF", "", "Archivos PDF (*.pdf)"
+            self, "Selecciona archivos PDF o imagenes", "",
+            "PDF e imagenes (*.pdf *.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff *.gif);;"
+            "Archivos PDF (*.pdf)"
+        )
+        if paths:
+            self.add_files(paths)
+
+    def pick_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Selecciona imagenes para convertir a PDF", "",
+            "Imagenes (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff *.gif)"
         )
         if paths:
             self.add_files(paths)
 
     def add_files(self, paths):
         for path in paths:
-            if not path.lower().endswith(".pdf"):
+            if not path.lower().endswith(SUPPORTED_EXTS):
                 continue
             card = self.board.add_card(path)
             worker = ThumbWorker(card.item_id, path)
@@ -1182,6 +1450,74 @@ class MainWindow(QMainWindow):
             card.update_info()
         self._update_info()
 
+    # --------------------------------------------------------------- split
+    def split_selected(self):
+        cards = self.board.selected_cards()
+        if len(cards) != 1:
+            QMessageBox.information(
+                self, "Dividir PDF",
+                "Selecciona exactamente un PDF para dividirlo.")
+            return
+        card = cards[0]
+        if is_image(card.path):
+            QMessageBox.information(
+                self, "Dividir PDF",
+                "Las imagenes tienen una sola pagina: no se pueden dividir.\n"
+                "Selecciona un archivo PDF.")
+            return
+        if not isinstance(card.pages, int):
+            QMessageBox.information(
+                self, "Dividir PDF",
+                "Espera un momento: el documento aun se esta analizando.")
+            return
+
+        dlg = SplitDialog(card.path, card.pages, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        parts, single_pages = dlg.result_parts()
+        if not parts:
+            QMessageBox.warning(self, "Dividir PDF",
+                                "No hay rangos validos para dividir.")
+            return
+
+        out_dir = QFileDialog.getExistingDirectory(
+            self, "Carpeta donde guardar los PDFs divididos",
+            os.path.dirname(card.path))
+        if not out_dir:
+            return
+
+        base = os.path.splitext(os.path.basename(card.path))[0]
+        self.split_btn.setEnabled(False)
+        self.split_btn.setText("Dividiendo...")
+        worker = SplitWorker(card.path, parts, out_dir, base, single_pages)
+        worker.signals.done.connect(self._split_done)
+        worker.signals.failed.connect(self._split_failed)
+        self.pool.start(worker)
+
+    @Slot(list)
+    def _split_done(self, files):
+        self.split_btn.setText("Dividir PDF")
+        self._update_state()
+        box = QMessageBox(self)
+        box.setWindowTitle("Listo")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"El PDF se dividio en {len(files)} archivo"
+                    f"{'s' if len(files) != 1 else ''}.")
+        box.setInformativeText("\n".join(os.path.basename(f) for f in files[:8])
+                               + ("\n..." if len(files) > 8 else ""))
+        open_btn = box.addButton("Abrir carpeta", QMessageBox.AcceptRole)
+        box.addButton("Cerrar", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == open_btn and files:
+            os.startfile(os.path.dirname(files[0]))
+
+    @Slot(str)
+    def _split_failed(self, msg):
+        self.split_btn.setText("Dividir PDF")
+        self._update_state()
+        QMessageBox.critical(self, "Error al dividir",
+                             f"No se pudo dividir el PDF:\n\n{msg}")
+
     # ------------------------------------------------------------- preview
     def preview_card(self, card):
         if card is None:
@@ -1210,19 +1546,20 @@ class MainWindow(QMainWindow):
         n = len(self.board.cards)
         sel = len(self.board.selected_cards())
         self.stack.setCurrentIndex(1 if n else 0)
-        self.merge_btn.setEnabled(n >= 2 and not self._merging)
+        self.merge_btn.setEnabled(n >= 1 and not self._merging)
         self.remove_btn.setEnabled(sel > 0)
         self.clear_btn.setEnabled(n > 0)
         self.rot_left_btn.setEnabled(sel > 0)
         self.rot_right_btn.setEnabled(sel > 0)
         self.range_btn.setEnabled(sel > 0)
+        self.split_btn.setEnabled(sel == 1)
 
     # ------------------------------------------------------------------ merge
     def merge(self):
         cards = self.board.cards
-        if len(cards) < 2:
+        if not cards:
             QMessageBox.information(self, "Unir PDF",
-                                    "Anade al menos 2 archivos PDF para poder unirlos.")
+                                    "Anade al menos un archivo PDF o una imagen.")
             return
         first_dir = os.path.dirname(cards[0].path)
         default_out = os.path.join(first_dir, "documento_unido.pdf")
@@ -1321,6 +1658,23 @@ QPushButton#toolAdd {{
 QPushButton#toolAdd:hover {{ background: {ACCENT_DARK}; }}
 QPushButton#toolAdd:pressed {{ background: {ACCENT_PRESSED}; }}
 
+QPushButton#toolImage {{
+    background: #fdeef4; color: #b03d72; border: 1px solid #f5cede;
+    border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+}}
+QPushButton#toolImage:hover {{ background: #fadbe8; border-color: #edb9cf; }}
+QPushButton#toolImage:pressed {{ background: #f5c8dc; }}
+
+QPushButton#toolSplit {{
+    background: #e6f7f9; color: #197c8c; border: 1px solid #c8e9ee;
+    border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+}}
+QPushButton#toolSplit:hover {{ background: #d4f0f4; border-color: #a9dde5; }}
+QPushButton#toolSplit:pressed {{ background: #c2e8ee; }}
+QPushButton#toolSplit:disabled {{
+    background: #f7f8f9; color: #c3c9cf; border-color: #edeff2;
+}}
+
 QPushButton#toolDanger {{
     background: #fdeeee; color: #b8352f; border: 1px solid #f2cfcd;
     border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
@@ -1385,6 +1739,21 @@ QPushButton#cardEye {{
     border-radius: 14px;
 }}
 QPushButton#cardEye:hover {{ background: {ACCENT}; border-color: {ACCENT}; }}
+
+#splitInfo {{ font-size: 13px; color: #3b414a; font-weight: 600; }}
+#splitSummary {{ font-size: 12px; color: {ACCENT}; font-weight: 600; padding-top: 2px; }}
+QRadioButton {{ font-size: 13px; color: #3b414a; spacing: 8px; }}
+QLineEdit {{
+    border: 1px solid #d8dde2; border-radius: 6px; padding: 7px 10px;
+    font-size: 13px; background: #ffffff;
+}}
+QLineEdit:focus {{ border-color: {ACCENT}; }}
+QLineEdit:disabled {{ background: #f5f6f8; color: #b6bcc3; }}
+QSpinBox {{
+    border: 1px solid #d8dde2; border-radius: 6px; padding: 4px 6px;
+    font-size: 13px; background: #ffffff; min-width: 56px;
+}}
+QSpinBox:disabled {{ background: #f5f6f8; color: #b6bcc3; }}
 
 #previewStatus {{
     background: {ACCENT}; color: white; font-size: 13px; font-weight: 600; padding: 8px 16px;
