@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="icon.png" width="96" alt="Unir PDF" />
+<img src="icon.png" width="96" alt="CONTROL PDF" />
 
-# Unir PDF
+# CONTROL PDF
 
-**Aplicación de escritorio para fusionar archivos PDF en uno solo — 100 % local, sin subir tus documentos a Internet.**
+**Suite de escritorio para trabajar con PDF: unir, dividir, comprimir y convertir imágenes — 100 % local, sin subir tus documentos a Internet.**
 
-Inspirada en la función *"Unir PDF"* de iLovePDF, pero como app nativa de Windows.
+Inspirada en las herramientas de iLovePDF (unir, dividir, comprimir, imagen a PDF), pero como app nativa de Windows.
 
 *by · **LUCAS CORBO***
 
@@ -28,6 +28,9 @@ Inspirada en la función *"Unir PDF"* de iLovePDF, pero como app nativa de Windo
 - ✂️ **Dividir PDF** (como iLovePDF): por rangos personalizados (`1-3,4-7`), en partes
   iguales cada N páginas, o extrayendo cada página como PDF individual — con resumen
   en vivo y nombres descriptivos (`documento_paginas_1-3.pdf`).
+- 🗜️ **Comprimir PDF** (como iLovePDF): 3 niveles (menos / recomendada / extrema),
+  recomprime imágenes y optimiza fuentes; reporta tamaño antes/después y % ahorrado.
+  Soporta varios archivos a la vez.
 - 🗑️ Quitar archivos individualmente (✕ en cada tarjeta) o vaciar todo.
 - 📄 **Unir** todo en un único PDF respetando orden, rotaciones y rangos.
 - 🎨 Interfaz profesional en verde navy, iconos vectoriales dibujados a mano (nítidos en HiDPI) y barra de herramientas con color por tipo de acción.

@@ -1,5 +1,5 @@
 ========================================
-   UNIR PDF  -  Edicion GOUVIA S.A.
+   CONTROL PDF  -  Edicion GOUVIA S.A.
               by lcorbo
 ========================================
 
@@ -7,7 +7,7 @@ COMO INSTALAR (Windows 10 / 11)
 -------------------------------------
 1. Copia esta carpeta completa al equipo (o dejala en el pendrive).
 2. Haz doble clic en:   Instalar.bat
-3. Listo. Se creara el acceso directo "Unir PDF - Gouvia SA"
+3. Listo. Se creara el acceso directo "CONTROL PDF - Gouvia SA"
    en el Escritorio y en el Menu Inicio.
 
    * No necesita permisos de administrador.
@@ -15,7 +15,7 @@ COMO INSTALAR (Windows 10 / 11)
 
 COMO USAR
 -------------------------------------
-- Abre "Unir PDF - Gouvia SA" desde el Escritorio.
+- Abre "CONTROL PDF - Gouvia SA" desde el Escritorio.
 - Arrastra tus archivos PDF a la ventana (o pulsa "Anadir archivos").
 - Ordenalos arrastrando las tarjetas.
 - Opcional: rotar paginas, elegir rango de paginas o previsualizar.
@@ -24,6 +24,6 @@ COMO USAR
 COMO DESINSTALAR
 -------------------------------------
 - Doble clic en Desinstalar.bat, o
-- "Agregar o quitar programas" > "Unir PDF - Gouvia SA" > Desinstalar.
+- "Agregar o quitar programas" > "CONTROL PDF - Gouvia SA" > Desinstalar.
 
 ========================================

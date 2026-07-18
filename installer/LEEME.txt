@@ -1,12 +1,12 @@
 ========================================
-   UNIR PDF  -  by Lucas Corbo
+   CONTROL PDF  -  by Lucas Corbo
 ========================================
 
 COMO INSTALAR (Windows 10 / 11)
 -------------------------------------
 1. Copia esta carpeta completa al equipo (o dejala en el pendrive).
 2. Haz doble clic en:   Instalar.bat
-3. Listo. Se creara un acceso directo "Unir PDF" en el Escritorio
+3. Listo. Se creara un acceso directo "CONTROL PDF" en el Escritorio
    y en el Menu Inicio.
 
    * No necesita permisos de administrador.
@@ -14,7 +14,7 @@ COMO INSTALAR (Windows 10 / 11)
 
 COMO USAR
 -------------------------------------
-- Abre "Unir PDF" desde el Escritorio.
+- Abre "CONTROL PDF" desde el Escritorio.
 - Arrastra tus archivos PDF a la ventana (o pulsa "Anadir archivos").
 - Ordenalos arrastrando las miniaturas.
 - Opcional: seleccionalos y usa "Rotar" o "Rango de paginas...".
@@ -23,6 +23,6 @@ COMO USAR
 COMO DESINSTALAR
 -------------------------------------
 - Doble clic en Desinstalar.bat, o
-- Ve a "Agregar o quitar programas" > "Unir PDF" > Desinstalar.
+- Ve a "Agregar o quitar programas" > "CONTROL PDF" > Desinstalar.
 
 ========================================

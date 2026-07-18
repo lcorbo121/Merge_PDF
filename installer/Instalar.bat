@@ -1,14 +1,14 @@
 @echo off
 setlocal
-title Instalar Unir PDF
+title Instalar CONTROL PDF
 color 0A
 
-set "APPNAME=Unir PDF"
+set "APPNAME=CONTROL PDF"
 set "INSTALL_DIR=%LOCALAPPDATA%\Programs\UnirPDF"
 set "SRC=%~dp0UnirPDF.exe"
 
 echo ==============================================
-echo             INSTALAR  -  Unir PDF
+echo             INSTALAR  -  CONTROL PDF
 echo               by Lucas Corbo
 echo ==============================================
 echo.
@@ -30,11 +30,11 @@ copy /y "%SRC%" "%INSTALL_DIR%\UnirPDF.exe" >nul
 copy /y "%~dp0Desinstalar.bat" "%INSTALL_DIR%\Desinstalar.bat" >nul
 
 echo  Creando accesos directos (Escritorio y Menu Inicio)...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$w=New-Object -ComObject WScript.Shell; $t='%INSTALL_DIR%\UnirPDF.exe'; foreach($p in @(([Environment]::GetFolderPath('Programs')+'\Unir PDF.lnk'),([Environment]::GetFolderPath('Desktop')+'\Unir PDF.lnk'))){ $s=$w.CreateShortcut($p); $s.TargetPath=$t; $s.IconLocation=$t; $s.WorkingDirectory='%INSTALL_DIR%'; $s.Description='Unir archivos PDF'; $s.Save() }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$w=New-Object -ComObject WScript.Shell; $t='%INSTALL_DIR%\UnirPDF.exe'; foreach($p in @(([Environment]::GetFolderPath('Programs')+'\CONTROL PDF.lnk'),([Environment]::GetFolderPath('Desktop')+'\CONTROL PDF.lnk'))){ $s=$w.CreateShortcut($p); $s.TargetPath=$t; $s.IconLocation=$t; $s.WorkingDirectory='%INSTALL_DIR%'; $s.Description='CONTROL PDF - herramientas PDF'; $s.Save() }"
 
 echo  Registrando en 'Agregar o quitar programas'...
 set "REGK=HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\UnirPDF"
-reg add "%REGK%" /v DisplayName     /t REG_SZ    /d "Unir PDF"                          /f >nul
+reg add "%REGK%" /v DisplayName     /t REG_SZ    /d "CONTROL PDF"                          /f >nul
 reg add "%REGK%" /v DisplayIcon     /t REG_SZ    /d "%INSTALL_DIR%\UnirPDF.exe"         /f >nul
 reg add "%REGK%" /v DisplayVersion  /t REG_SZ    /d "1.0"                               /f >nul
 reg add "%REGK%" /v Publisher       /t REG_SZ    /d "Lucas Corbo"                       /f >nul
@@ -49,7 +49,7 @@ echo   Instalacion completada correctamente.
 echo   Acceso directo creado en el Escritorio.
 echo  ============================================
 echo.
-choice /c SN /n /m "Abrir Unir PDF ahora? (S/N): "
+choice /c SN /n /m "Abrir CONTROL PDF ahora? (S/N): "
 if errorlevel 2 goto :end
 start "" "%INSTALL_DIR%\UnirPDF.exe"
 :end

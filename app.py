@@ -71,7 +71,7 @@ RANGE_BG = _T.get("range_bg", "#f1ecfa")        # boton rango de paginas
 RANGE_FG = _T.get("range_fg", "#6d4fa1")
 RANGE_BORDER = _T.get("range_border", "#ddd1f0")
 RANGE_HOVER = _T.get("range_hover", "#e6ddf5")
-WINDOW_TITLE = _T.get("window_title", "Unir PDF")
+WINDOW_TITLE = _T.get("window_title", "CONTROL PDF")
 APP_ICON = _T.get("icon", "icon.ico")           # icono de ventana/barra de tareas
 CREDIT_TEXT = _T.get("credit_text", "LUCAS CORBO")
 CREDIT_SMALL = bool(_T.get("credit_small", False))
@@ -286,6 +286,52 @@ class SplitWorker(QRunnable):
             self.signals.failed.emit(str(exc))
 
 
+class CompressSignals(QObject):
+    done = Signal(list)                 # [(ruta, bytes_antes, bytes_despues)]
+    failed = Signal(str)
+
+
+class CompressWorker(QRunnable):
+    """Comprime PDFs recomprimiendo imagenes y limpiando el documento."""
+
+    def __init__(self, jobs: list, quality: int, dpi_target: int,
+                 dpi_threshold: int):
+        super().__init__()
+        self.jobs = jobs                # lista de (origen, destino)
+        self.quality = quality
+        self.dpi_target = dpi_target
+        self.dpi_threshold = dpi_threshold
+        self.signals = CompressSignals()
+
+    @Slot()
+    def run(self):
+        try:
+            results = []
+            for src, out in self.jobs:
+                doc = fitz.open(src)
+                # recomprimir/submuestrear imagenes (si la version lo soporta)
+                try:
+                    doc.rewrite_images(
+                        dpi_threshold=self.dpi_threshold,
+                        dpi_target=self.dpi_target,
+                        quality=self.quality,
+                        lossy=True, lossless=True,
+                    )
+                except Exception:
+                    pass
+                # reducir fuentes incrustadas a los glifos usados
+                try:
+                    doc.subset_fonts()
+                except Exception:
+                    pass
+                doc.save(out, garbage=4, deflate=True, clean=True)
+                doc.close()
+                results.append((out, os.path.getsize(src), os.path.getsize(out)))
+            self.signals.done.emit(results)
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+
+
 def parse_ranges(spec, total: int) -> list[int]:
     """Convierte "1-3,5,8-10" en indices 0-based validados. None/"" = todas."""
     if not spec or not str(spec).strip():
@@ -478,6 +524,35 @@ def split_pixmap(color: str, size: int = 16) -> QPixmap:
     pen2.setStyle(Qt.DashLine)
     p.setPen(pen2)
     p.drawLine(QPointF(size / 2, 1.5), QPointF(size / 2, size - 1.5))
+    p.end()
+    return pm
+
+
+def compress_pixmap(color: str, size: int = 16) -> QPixmap:
+    """Icono de comprimir: dos flechas convergiendo hacia una barra central."""
+    pm = _blank(size)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.5)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    c = size / 2
+    # barra central
+    p.drawLine(QPointF(3, c), QPointF(size - 3, c))
+    # flecha superior hacia abajo
+    p.drawLine(QPointF(c, 1.5), QPointF(c, c - 3.2))
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawPolygon([QPointF(c - 2.4, c - 3.6), QPointF(c + 2.4, c - 3.6),
+                   QPointF(c, c - 1.2)])
+    # flecha inferior hacia arriba
+    p.setPen(pen)
+    p.drawLine(QPointF(c, size - 1.5), QPointF(c, c + 3.2))
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawPolygon([QPointF(c - 2.4, c + 3.6), QPointF(c + 2.4, c + 3.6),
+                   QPointF(c, c + 1.2)])
     p.end()
     return pm
 
@@ -1167,6 +1242,71 @@ class SplitDialog(QDialog):
 
 
 # ----------------------------------------------------------------------------
+# Dialogo Comprimir PDF (como ilovepdf: 3 niveles de compresion)
+# ----------------------------------------------------------------------------
+class CompressDialog(QDialog):
+    # (calidad JPEG, dpi objetivo, umbral dpi)
+    LEVELS = {
+        "low":     (80, 150, 200),
+        "medium":  (60, 120, 150),
+        "extreme": (30, 72, 100),
+    }
+
+    def __init__(self, n_files: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Comprimir PDF")
+        icon_file = resource_path(APP_ICON)
+        if os.path.exists(icon_file):
+            self.setWindowIcon(QIcon(icon_file))
+        self.setMinimumWidth(430)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(22, 20, 22, 18)
+        v.setSpacing(10)
+
+        info = QLabel(
+            f"Se comprimira{'n' if n_files != 1 else ''} {n_files} "
+            f"archivo{'s' if n_files != 1 else ''} PDF. Elige el nivel:")
+        info.setObjectName("splitInfo")
+        v.addWidget(info)
+
+        def option(title, sub):
+            rb = QRadioButton(title)
+            lbl = QLabel(sub)
+            lbl.setObjectName("compressSub")
+            v.addWidget(rb)
+            v.addWidget(lbl)
+            return rb
+
+        self.rb_low = option("Menos compresion",
+                             "Alta calidad de imagen, reduce menos el tamano.")
+        self.rb_medium = option("Compresion recomendada",
+                                "Buena calidad y buena reduccion de tamano.")
+        self.rb_medium.setChecked(True)
+        self.rb_extreme = option("Compresion extrema",
+                                 "Maxima reduccion de tamano, menor calidad.")
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel = QPushButton("Cancelar")
+        cancel.setObjectName("secondary")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("Comprimir PDF")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self.accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        v.addLayout(btns)
+
+    def level_params(self):
+        if self.rb_low.isChecked():
+            return self.LEVELS["low"]
+        if self.rb_extreme.isChecked():
+            return self.LEVELS["extreme"]
+        return self.LEVELS["medium"]
+
+
+# ----------------------------------------------------------------------------
 # Pastilla de credito clicable (abre el perfil del autor)
 # ----------------------------------------------------------------------------
 class BrandPill(QFrame):
@@ -1212,7 +1352,7 @@ class MainWindow(QMainWindow):
             icon_png = resource_path(APP_ICON)
             if os.path.exists(icon_png):
                 logo.setPixmap(QIcon(icon_png).pixmap(28, 28))
-        title = QLabel("Unir PDF")
+        title = QLabel("CONTROL PDF")
         title.setObjectName("appTitle")
 
         # credito: "by · <autor>" — pastilla fina y clicable (abre LinkedIn)
@@ -1264,6 +1404,8 @@ class MainWindow(QMainWindow):
         self.range_btn = tool_button("Rango de paginas...", "toolRange")
         self.split_btn = tool_button("Dividir PDF", "toolSplit")
         self.split_btn.setIcon(QIcon(split_pixmap("#197c8c")))
+        self.compress_btn = tool_button("Comprimir PDF", "toolCompress")
+        self.compress_btn.setIcon(QIcon(compress_pixmap("#a97a10")))
 
         sep = QFrame()
         sep.setObjectName("sep")
@@ -1278,6 +1420,7 @@ class MainWindow(QMainWindow):
         tl.addWidget(self.rot_right_btn)
         tl.addWidget(self.range_btn)
         tl.addWidget(self.split_btn)
+        tl.addWidget(self.compress_btn)
         tl.addStretch()
 
         # ---- centro: pila (zona vacia / tablero con scroll) ----------------
@@ -1327,6 +1470,7 @@ class MainWindow(QMainWindow):
         self.rot_right_btn.clicked.connect(lambda: self.rotate_selected(90))
         self.range_btn.clicked.connect(self.set_range_selected)
         self.split_btn.clicked.connect(self.split_selected)
+        self.compress_btn.clicked.connect(self.compress_selected)
         self.merge_btn.clicked.connect(self.merge)
         self.dropzone.selectClicked.connect(self.pick_files)
         self.dropzone.filesDropped.connect(self.add_files)
@@ -1518,6 +1662,98 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "Error al dividir",
                              f"No se pudo dividir el PDF:\n\n{msg}")
 
+    # ------------------------------------------------------------ compress
+    def compress_selected(self):
+        cards = [c for c in self.board.selected_cards() if not is_image(c.path)]
+        if not cards:
+            QMessageBox.information(
+                self, "Comprimir PDF",
+                "Selecciona al menos un archivo PDF para comprimir.\n"
+                "(Las imagenes no se comprimen aqui.)")
+            return
+
+        dlg = CompressDialog(len(cards), self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        quality, dpi_target, dpi_threshold = dlg.level_params()
+
+        jobs = []
+        if len(cards) == 1:
+            src = cards[0].path
+            base = os.path.splitext(os.path.basename(src))[0]
+            default_out = os.path.join(os.path.dirname(src),
+                                       base + "_comprimido.pdf")
+            out, _ = QFileDialog.getSaveFileName(
+                self, "Guardar PDF comprimido", default_out,
+                "Archivos PDF (*.pdf)")
+            if not out:
+                return
+            if not out.lower().endswith(".pdf"):
+                out += ".pdf"
+            jobs.append((src, out))
+        else:
+            out_dir = QFileDialog.getExistingDirectory(
+                self, "Carpeta donde guardar los PDFs comprimidos",
+                os.path.dirname(cards[0].path))
+            if not out_dir:
+                return
+            for c in cards:
+                base = os.path.splitext(os.path.basename(c.path))[0]
+                out = os.path.join(out_dir, base + "_comprimido.pdf")
+                n = 2
+                while os.path.exists(out):
+                    out = os.path.join(out_dir, f"{base}_comprimido_{n}.pdf")
+                    n += 1
+                jobs.append((c.path, out))
+
+        self.compress_btn.setEnabled(False)
+        self.compress_btn.setText("Comprimiendo...")
+        worker = CompressWorker(jobs, quality, dpi_target, dpi_threshold)
+        worker.signals.done.connect(self._compress_done)
+        worker.signals.failed.connect(self._compress_failed)
+        self.pool.start(worker)
+
+    @staticmethod
+    def _fmt_size(n: int) -> str:
+        for unit in ("B", "KB", "MB", "GB"):
+            if n < 1024 or unit == "GB":
+                return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+            n /= 1024
+        return f"{n:.1f} GB"
+
+    @Slot(list)
+    def _compress_done(self, results):
+        self.compress_btn.setText("Comprimir PDF")
+        self._update_state()
+        before = sum(r[1] for r in results)
+        after = sum(r[2] for r in results)
+        saved = (1 - after / before) * 100 if before else 0
+        lines = [
+            f"{os.path.basename(out)}:  "
+            f"{self._fmt_size(b)} → {self._fmt_size(a)}"
+            for out, b, a in results[:8]
+        ]
+        if len(results) > 8:
+            lines.append("...")
+        box = QMessageBox(self)
+        box.setWindowTitle("Listo")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"Compresion completada: {self._fmt_size(before)} → "
+                    f"{self._fmt_size(after)}  (−{saved:.0f}%)")
+        box.setInformativeText("\n".join(lines))
+        open_btn = box.addButton("Abrir carpeta", QMessageBox.AcceptRole)
+        box.addButton("Cerrar", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == open_btn and results:
+            os.startfile(os.path.dirname(results[0][0]))
+
+    @Slot(str)
+    def _compress_failed(self, msg):
+        self.compress_btn.setText("Comprimir PDF")
+        self._update_state()
+        QMessageBox.critical(self, "Error al comprimir",
+                             f"No se pudo comprimir:\n\n{msg}")
+
     # ------------------------------------------------------------- preview
     def preview_card(self, card):
         if card is None:
@@ -1553,6 +1789,7 @@ class MainWindow(QMainWindow):
         self.rot_right_btn.setEnabled(sel > 0)
         self.range_btn.setEnabled(sel > 0)
         self.split_btn.setEnabled(sel == 1)
+        self.compress_btn.setEnabled(sel > 0)
 
     # ------------------------------------------------------------------ merge
     def merge(self):
@@ -1675,6 +1912,16 @@ QPushButton#toolSplit:disabled {{
     background: #f7f8f9; color: #c3c9cf; border-color: #edeff2;
 }}
 
+QPushButton#toolCompress {{
+    background: #fbf3e0; color: #a97a10; border: 1px solid #efdcb2;
+    border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+}}
+QPushButton#toolCompress:hover {{ background: #f6e9c8; border-color: #e5cd96; }}
+QPushButton#toolCompress:pressed {{ background: #f0dfb2; }}
+QPushButton#toolCompress:disabled {{
+    background: #f7f8f9; color: #c3c9cf; border-color: #edeff2;
+}}
+
 QPushButton#toolDanger {{
     background: #fdeeee; color: #b8352f; border: 1px solid #f2cfcd;
     border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600;
@@ -1741,6 +1988,7 @@ QPushButton#cardEye {{
 QPushButton#cardEye:hover {{ background: {ACCENT}; border-color: {ACCENT}; }}
 
 #splitInfo {{ font-size: 13px; color: #3b414a; font-weight: 600; }}
+#compressSub {{ font-size: 11px; color: #8a919b; margin-left: 26px; }}
 #splitSummary {{ font-size: 12px; color: {ACCENT}; font-weight: 600; padding-top: 2px; }}
 QRadioButton {{ font-size: 13px; color: #3b414a; spacing: 8px; }}
 QLineEdit {{
@@ -1777,7 +2025,7 @@ def main():
         pass
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Unir PDF")
+    app.setApplicationName("CONTROL PDF")
     app.setFont(QFont("Segoe UI", 10))
     icon_file = resource_path(APP_ICON)
     if os.path.exists(icon_file):
